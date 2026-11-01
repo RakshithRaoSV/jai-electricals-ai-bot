@@ -1,15 +1,12 @@
-# Environments
-venv/
-__pycache__/
-
-# Credentials & Secrets (NEVER UPLOAD THESE)
+# Google OAuth & API Keys (NEVER UPLOAD THESE)
 .env
 client_secret.json
 credentials.json
 token.json
+# Python Virtual Environment & Caches
+venv/
+__pycache__/
+*.pyc
 
-# Local artifacts
-*.pdf
-bot_log.txt
-*.log
-run_bot.bat
+# Local Data
+temp_attachments/

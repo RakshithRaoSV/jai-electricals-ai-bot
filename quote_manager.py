@@ -55,26 +55,6 @@ def get_services(force_refresh=False):
     creds = get_oauth_credentials(force_refresh)
     return build('sheets', 'v4', credentials=creds), build('drive', 'v3', credentials=creds), build('gmail', 'v1', credentials=creds), AuthorizedSession(creds)
 
-def load_master_stock_map(sheets_service):
-    res = sheets_service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range='Master_Stock!A:F').execute(num_retries=3)
-    rows = res.get('values', [])
-    if not rows: return {}, []
-    headers = [h.strip().upper() for h in rows[0]]
-    stock_map = {}
-    for row in rows[1:]:
-        row += [''] * (len(headers) - len(row))
-        item_dict = dict(zip(headers, row))
-        name = item_dict.get('ITEM_NAME', '').strip()
-        if name: stock_map[name.upper()] = item_dict
-    return stock_map, rows[0]
-
-def sync_item_to_master_stock(sheets_service, stock_map, item_name, hsn, uom, brand, base_price, raw_alias=""):
-    clean_name = str(item_name).strip().upper()
-    if not clean_name or clean_name == "—" or clean_name in stock_map: return
-    new_row = [clean_name, str(hsn or '').upper(), str(uom or 'NO').upper(), str(brand or '').upper(), str(base_price or ''), str(raw_alias or '').upper()]
-    sheets_service.spreadsheets().values().append(spreadsheetId=SPREADSHEET_ID, range='Master_Stock!A:F', valueInputOption='USER_ENTERED', insertDataOption='INSERT_ROWS', body={'values': [new_row]}).execute(num_retries=3)
-    stock_map[clean_name] = {'BRAND': str(brand or '').upper(), 'HSN_CODE': str(hsn or '').upper(), 'BASE_PRICE': str(base_price or '')}
-
 def get_or_create_company_folder(drive_service, company_name):
     safe_name = company_name.replace("'", "\\'")
     query = f"'{ARCHIVE_FOLDER_ID}' in parents and name = '{safe_name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
@@ -104,11 +84,9 @@ def send_quote_email(gmail_service, recipient_email, cc_emails, quote_no, compan
     if not recipient_email or '@' not in recipient_email: return
     msg = EmailMessage()
     
-    # --- NEW: GMAIL SUBJECT MATCHING LOGIC ---
     original_subject = ""
     if thread_id:
         try:
-            # Safely fetch the exact subject of the original email thread
             thread_data = gmail_service.users().threads().get(userId='me', id=thread_id, format='metadata', metadataHeaders=['Subject']).execute(num_retries=3)
             for t_msg in thread_data.get('messages', []):
                 for header in t_msg.get('payload', {}).get('headers', []):
@@ -116,16 +94,13 @@ def send_quote_email(gmail_service, recipient_email, cc_emails, quote_no, compan
                         original_subject = header['value']
                         break
                 if original_subject: break
-        except Exception as e:
-            print(f"    [!] Warning: Could not fetch original thread subject: {e}")
+        except Exception as e: pass
             
-    # If we found the original subject, we MUST use it so Gmail threads it properly.
     if original_subject:
         if not original_subject.lower().startswith('re:'):
             original_subject = f"Re: {original_subject}"
         msg['Subject'] = original_subject
     else:
-        # Fallback if no thread is found
         subject_tail = f"({company_name})" if po_ref.upper() == 'GENERAL' else f"({company_name} - {po_ref})"
         msg['Subject'] = f"Quotation {quote_no} - Jai Electricals {subject_tail}"
         
@@ -136,7 +111,6 @@ def send_quote_email(gmail_service, recipient_email, cc_emails, quote_no, compan
     if cc_emails: all_ccs.append(cc_emails)
     msg['Cc'] = ", ".join(all_ccs)
     
-    # Bind the email into the original thread for the client & staff
     if thread_id and message_id:
         msg['In-Reply-To'] = message_id
         msg['References'] = message_id
@@ -145,8 +119,7 @@ def send_quote_email(gmail_service, recipient_email, cc_emails, quote_no, compan
     msg.add_attachment(pdf_bytes, maintype='application', subtype='pdf', filename=pdf_filename)
     
     send_body = {'raw': base64.urlsafe_b64encode(msg.as_bytes()).decode('utf-8')}
-    if thread_id:
-        send_body['threadId'] = thread_id
+    if thread_id: send_body['threadId'] = thread_id
         
     gmail_service.users().messages().send(userId='me', body=send_body).execute(num_retries=3)
 
@@ -159,6 +132,28 @@ def clean_num(v):
     s = str(v).replace(',', '')
     m = re.search(r'-?\d+(?:\.\d+)?', s)
     return float(m.group()) if m else 0.0
+
+def get_and_increment_quote_number(sheets_service, company_name):
+    result = sheets_service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range='Client Master!A:B').execute()
+    rows = result.get('values', [])
+    clean_company = company_name.strip()
+    
+    for i, row in enumerate(rows):
+        if i == 0: continue
+        if len(row) > 0 and row[0].strip().lower() == clean_company.lower():
+            next_quote_num = int(row[1]) if len(row) > 1 else 1000
+            sheets_service.spreadsheets().values().update(
+                spreadsheetId=SPREADSHEET_ID, range=f'Client Master!B{i+1}',
+                valueInputOption='USER_ENTERED', body={'values': [[next_quote_num + 1]]}
+            ).execute()
+            return f"{clean_company.upper()}-{next_quote_num}"
+            
+    new_row_index = len(rows) + 1
+    sheets_service.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID, range=f'Client Master!A{new_row_index}:B{new_row_index}',
+        valueInputOption='USER_ENTERED', body={'values': [[clean_company, 1001]]}
+    ).execute()
+    return f"{clean_company.upper()}-1000"
 
 def _process_single_quote(sheets_service, drive_service, gmail_service, authed_session, quote_no, data):
     print(f" -> [Worker] Generating PDF for '{data['company']}' (PO: {data['po_ref']})...")
@@ -195,14 +190,16 @@ def _process_single_quote(sheets_service, drive_service, gmail_service, authed_s
     item_rows, python_subtotal = [], 0.0
     for idx, item in enumerate(items, start=1):
         row_num = 11 + idx  
-        bp_val, qty_val = clean_num(item.get('base_price')), clean_num(item.get('qty'))
-        d_raw = clean_num(item.get('discount'))
-        d_val = (d_raw / 100.0) if d_raw > 1.0 else d_raw
+        bp_val = clean_num(item.get('base_price'))
+        qty_val = clean_num(item.get('qty'))
+        d_val = clean_num(item.get('discount'))
         sheet_disc = d_val if d_val > 0 else ""
-        net_rate_fmla = f'=IF(B{row_num}="", "", G{row_num}*(1-IF(ISNUMBER(H{row_num}), H{row_num}, 0)))'
-        amt_fmla = f'=IF(B{row_num}="", "", D{row_num}*I{row_num})'
+        
+        net_rate_fmla = f'=IF(B{row_num}="", "", G{row_num})'
+        amt_fmla = f'=IF(B{row_num}="", "", (D{row_num}*G{row_num}) - IF(ISNUMBER(H{row_num}), H{row_num}, 0))'
+        
         item_rows.append([idx, str(item.get('official_name', '')).upper(), str(item.get('hsn', '')).upper(), qty_val, str(item.get('uom', '')).upper(), str(item.get('brand', '')).upper(), bp_val, sheet_disc, net_rate_fmla, amt_fmla])
-        python_subtotal += (qty_val * bp_val) * (1.0 - d_val)
+        python_subtotal += (qty_val * bp_val) - d_val
 
     last_row = 11 + len(items)
     frt_val = clean_num(data.get('freight'))
@@ -263,30 +260,32 @@ def _process_single_quote(sheets_service, drive_service, gmail_service, authed_s
         {'range': 'Quotation!A6', 'values': [[to_text]]},
         {'range': f'Quotation!A12:J{last_row}', 'values': item_rows},
         {'range': f'Quotation!A{words_row}', 'values': [[f"Amount in Words: {get_amount_in_words(round(est_gt))}"]]},
-        {'range': f'Quotation!J{new_subtotal_row}', 'values': [[f"=SUM(J12:J{last_row})"]]},
-        {'range': 'Quotation!L3:L5', 'values': [["STAFF REVISION CONTROL"], ["Type REVISE in M4 ->"], ["Status: Initial Quote Sent"]]},
-        {'range': 'Quotation!M4', 'values': [[""]]}
+        {'range': f'Quotation!J{new_subtotal_row}', 'values': [[f"=SUM(J12:J{new_subtotal_row - 1})"]]},
+        {'range': 'Quotation!L3:L5', 'values': [["STAFF REVISION CONTROL"], ["Click Box to Generate PDF ->"], ["Status: Initial Quote Sent"]]},
+        {'range': 'Quotation!M4', 'values': [["FALSE"]]}
     ]
     
-    tax_base = f"J{new_subtotal_row}"
-    if freight_row:
-        update_data.append({'range': f'Quotation!I{freight_row}:J{freight_row}', 'values': [["Freight", frt_val]]})
-        tax_base = f"(J{new_subtotal_row}+J{freight_row})"
+    formula_fill = []
+    sno_fill = []
+    for r_num in range(last_row + 1, new_subtotal_row):
+        sno_fill.append([f'=IF(B{r_num}="", "", {r_num}-11)'])
+        formula_fill.append([
+            f'=IF(B{r_num}="", "", G{r_num})',
+            f'=IF(B{r_num}="", "", (D{r_num}*G{r_num}) - IF(ISNUMBER(H{r_num}), H{r_num}, 0))'
+        ])
         
-    if tax1_row and 'IGST' in tax_reg:
-        update_data.append({'range': f'Quotation!I{tax1_row}:J{tax1_row}', 'values': [["IGST (18%)", f"=IFERROR({tax_base}*0.18, 0)"]]})
-    elif tax1_row:
-        update_data.append({'range': f'Quotation!I{tax1_row}:J{tax1_row}', 'values': [["CGST (9%)", f"=IFERROR({tax_base}*0.09, 0)"]]})
-        update_data.append({'range': f'Quotation!I{tax2_row}:J{tax2_row}', 'values': [["SGST (9%)", f"=IFERROR({tax_base}*0.09, 0)"]]})
-        
-    update_data.append({'range': f'Quotation!J{gt_row}', 'values': [[f"=SUM(J{new_subtotal_row}:J{gt_row-1})"]]})
+    if formula_fill:
+        update_data.append({'range': f'Quotation!A{last_row + 1}:A{new_subtotal_row - 1}', 'values': sno_fill})
+        update_data.append({'range': f'Quotation!I{last_row + 1}:J{new_subtotal_row - 1}', 'values': formula_fill})
+
     sheets_service.spreadsheets().values().batchUpdate(spreadsheetId=new_sheet_id, body={'valueInputOption': 'USER_ENTERED', 'data': update_data}).execute(num_retries=3)
 
     post_reqs = [
         {'mergeCells': {'range': {'sheetId': quotation_gid, 'startRowIndex': words_row - 1, 'endRowIndex': words_row, 'startColumnIndex': 0, 'endColumnIndex': 10}, 'mergeType': 'MERGE_ALL'}},
         {'updateDimensionProperties': {'range': {'sheetId': quotation_gid, 'dimension': 'ROWS', 'startIndex': last_row, 'endIndex': new_subtotal_row - 1}, 'properties': {'hiddenByUser': True}, 'fields': 'hiddenByUser'}},
         {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': new_subtotal_row - 1, 'endRowIndex': gt_row, 'startColumnIndex': 9, 'endColumnIndex': 10}, 'cell': {'userEnteredFormat': {'numberFormat': {'type': 'CURRENCY', 'pattern': '\"₹\"#,##0.00'}}}, 'fields': 'userEnteredFormat.numberFormat'}},
-        {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 11, 'endRowIndex': last_row, 'startColumnIndex': 7, 'endColumnIndex': 8}, 'cell': {'userEnteredFormat': {'numberFormat': {'type': 'PERCENT', 'pattern': '0%'}}}, 'fields': 'userEnteredFormat.numberFormat'}}
+        {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 11, 'endRowIndex': last_row, 'startColumnIndex': 7, 'endColumnIndex': 8}, 'cell': {'userEnteredFormat': {'numberFormat': {'type': 'PERCENT', 'pattern': '0%'}}}, 'fields': 'userEnteredFormat.numberFormat'}},
+        {'setDataValidation': {'range': {'sheetId': quotation_gid, 'startRowIndex': 3, 'endRowIndex': 4, 'startColumnIndex': 12, 'endColumnIndex': 13}, 'rule': {'condition': {'type': 'BOOLEAN'}, 'showCustomUi': True, 'strict': True}}}
     ]
     sheets_service.spreadsheets().batchUpdate(spreadsheetId=new_sheet_id, body={'requests': post_reqs}).execute(num_retries=3)
 
@@ -298,154 +297,151 @@ def _process_single_quote(sheets_service, drive_service, gmail_service, authed_s
     print(f" -> [Worker] Successfully finalized {quote_no} for {company}.")
     return quote_no, data
 
-def process_approved_quotes(sheets_service, drive_service, gmail_service, authed_session):
-    stock_map, _ = load_master_stock_map(sheets_service)
-    
+def process_quotes(sheets_service, drive_service, gmail_service, authed_session, tab_name):
     meta = sheets_service.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute(num_retries=3)
-    bulk_import_gid = next(s['properties']['sheetId'] for s in meta['sheets'] if s['properties']['title'] == 'Bulk Import')
+    sheet_gid = next(s['properties']['sheetId'] for s in meta['sheets'] if s['properties']['title'] == tab_name)
     
-    result = sheets_service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range='Bulk Import!A:R').execute(num_retries=3)
+    result = sheets_service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=f'{tab_name}!A:R').execute(num_retries=3)
     rows = result.get('values', [])
     if len(rows) <= 1: return
 
     approved_batches = {}
+    rejected_blocks = []
+    
     current_block_key = None
+    current_rejected_block = None
 
     for i, row in enumerate(rows[1:], start=2): 
         row += [''] * (18 - len(row))
         col_a, address, po_ref, source_link, status, client_req, official_name, brand, hsn, qty, uom, unit_price, discount, total, freight, gst_mode, tax_region, action = row[:18]
         
-        thread_id, message_id = "", ""
-        if " | TID:" in source_link:
-            s_parts = source_link.split(" | ")
-            for p in s_parts:
-                if p.startswith("TID:"): thread_id = p.replace("TID:", "").strip()
-                elif p.startswith("MID:"): message_id = p.replace("MID:", "").strip()
-        
         if col_a.strip():
             parts = col_a.split('\n')
-            company = parts[0].strip()
-            email = parts[1].strip() if len(parts) > 1 else ""
+            current_company = parts[0].strip()
+            current_email = parts[1].strip() if len(parts) > 1 else ""
             
             client_cc_str = ""
             if len(parts) > 2:
                 cc_parts = [p.replace("CC:", "").strip() for p in parts[2:] if p.upper().startswith("CC:")]
                 if cc_parts: client_cc_str = ", ".join(cc_parts)
             
-            clean_po = po_ref.strip() if po_ref.strip() else 'General'
+            current_po = po_ref.strip() if po_ref.strip() else 'General'
+            current_action = action.strip().upper()
             
-            if action.strip().upper() == 'APPROVE' and company:
-                current_block_key = f"{company}_{clean_po}_{i}"
+            current_thread, current_msg = "", ""
+            if " | TID:" in source_link:
+                s_parts = source_link.split(" | ")
+                for p in s_parts:
+                    if p.startswith("TID:"): current_thread = p.replace("TID:", "").strip()
+                    elif p.startswith("MID:"): current_msg = p.replace("MID:", "").strip()
+            
+            if current_action == 'APPROVE' and current_company:
+                current_block_key = f"{current_company}_{current_po}_{i}"
+                current_rejected_block = None
                 approved_batches[current_block_key] = {
-                    'company': company, 'email': email, 'cc_emails': client_cc_str, 'address': address, 
-                    'po_ref': clean_po, 'freight': freight, 'gst': gst_mode, 'tax_reg': tax_region, 
-                    'action_row': i, 'items': [], 'row_indices': [],
-                    'thread_id': thread_id, 'message_id': message_id
+                    'company': current_company, 'email': current_email, 'cc_emails': client_cc_str, 'address': address, 
+                    'po_ref': current_po, 'freight': freight, 'gst': gst_mode, 'tax_reg': tax_region, 
+                    'action_row': i, 'items': [], 'row_indices': [i],
+                    'thread_id': current_thread, 'message_id': current_msg
                 }
+            elif current_action == 'REJECT' and current_company:
+                current_block_key = None
+                current_rejected_block = {
+                    'company': current_company, 'email': current_email, 'po_ref': current_po, 
+                    'action_row': i, 'row_indices': [i]
+                }
+                rejected_blocks.append(current_rejected_block)
             else:
                 current_block_key = None 
+                current_rejected_block = None
                 
-        if current_block_key and client_req.strip():
-            cat = stock_map.get(official_name.upper(), {})
-            final_unit_price = unit_price.strip() if unit_price.strip() else cat.get('BASE_PRICE', '0')
-            final_brand = brand.strip() if brand.strip() else cat.get('BRAND', '')
-            final_hsn = hsn.strip() if hsn.strip() else cat.get('HSN_CODE', '')
-            
+        elif current_block_key and client_req.strip():
             approved_batches[current_block_key]['items'].append({
-                'official_name': official_name, 'qty': qty, 'uom': uom, 'discount': discount, 
-                'brand': final_brand, 'hsn': final_hsn, 'base_price': final_unit_price
+                'official_name': official_name.strip(), 'qty': qty, 'uom': uom, 'discount': discount, 
+                'brand': brand.strip(), 'hsn': hsn.strip(), 'base_price': unit_price.strip()
             })
             approved_batches[current_block_key]['row_indices'].append(i)
+            
+        elif current_rejected_block and client_req.strip():
+            current_rejected_block['row_indices'].append(i)
 
-    if not approved_batches: 
+    if not approved_batches and not rejected_blocks: 
         return
 
+    # Lock processing UI
     lock_requests = []
-    for data in approved_batches.values():
-        lock_requests.append({'range': f"Bulk Import!R{data['action_row']}", 'values': [['⌛ PROCESSING...']]})
-    sheets_service.spreadsheets().values().batchUpdate(
-        spreadsheetId=SPREADSHEET_ID, 
-        body={'valueInputOption': 'USER_ENTERED', 'data': lock_requests}
-    ).execute(num_retries=3)
+    for data in approved_batches.values(): lock_requests.append({'range': f"{tab_name}!R{data['action_row']}", 'values': [['⌛ PROCESSING...']]})
+    for r_data in rejected_blocks: lock_requests.append({'range': f"{tab_name}!R{r_data['action_row']}", 'values': [['🗑️ REJECTING...']]})
+    if lock_requests:
+        sheets_service.spreadsheets().values().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={'valueInputOption': 'USER_ENTERED', 'data': lock_requests}).execute(num_retries=3)
     
-    print(f"\n[Module] Found {len(approved_batches)} approved quotes. Processing sequentially to protect APIs...")
+    print(f"\n[Module] Found {len(approved_batches)} approved and {len(rejected_blocks)} rejected quotes in {tab_name}.")
     
     history_records = []
     blocks_to_delete = []
-    base_quote_num = int(datetime.now().timestamp()) % 10000
     
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        futures = []
-        for index, (key, data) in enumerate(approved_batches.items()):
-            quote_no = f"QTN-{base_quote_num + index:04d}"
-            futures.append(executor.submit(_process_single_quote, sheets_service, drive_service, gmail_service, authed_session, quote_no, data))
-            time.sleep(1)
-            
-        for future in as_completed(futures):
-            try:
-                completed_quote_no, completed_data = future.result()
+    # Process Approvals
+    if approved_batches:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            futures = []
+            for index, (key, data) in enumerate(approved_batches.items()):
+                quote_no = get_and_increment_quote_number(sheets_service, data['company'])
+                futures.append(executor.submit(_process_single_quote, sheets_service, drive_service, gmail_service, authed_session, quote_no, data))
+                time.sleep(1)
                 
-                history_records.append([
-                    datetime.now().strftime('%d/%m/%Y %H:%M'),
-                    completed_quote_no,
-                    completed_data['company'],
-                    completed_data['email'],
-                    completed_data['po_ref']
-                ])
-                
-                start_row = completed_data['action_row']
-                end_row = completed_data['row_indices'][-1] + 2
-                blocks_to_delete.append((start_row, end_row))
-                
-            except Exception as e:
-                print(f" -> [Error] A worker thread failed: {e}")
+            for future in as_completed(futures):
+                try:
+                    completed_quote_no, completed_data = future.result()
+                    history_records.append([datetime.now().strftime('%d/%m/%Y %H:%M'), completed_quote_no, completed_data['company'], completed_data['email'], completed_data['po_ref']])
+                    blocks_to_delete.append((completed_data['row_indices'][0], completed_data['row_indices'][-1]))
+                except Exception as e:
+                    print(f" -> [Error] A worker thread failed: {e}")
 
+    # Process Rejections
+    for r_block in rejected_blocks:
+        history_records.append([datetime.now().strftime('%d/%m/%Y %H:%M'), "[REJECTED]", r_block['company'], r_block['email'], r_block['po_ref']])
+        blocks_to_delete.append((r_block['row_indices'][0], r_block['row_indices'][-1]))
+
+    # Archive to History
     if history_records:
         sheets_service.spreadsheets().values().append(
             spreadsheetId=SPREADSHEET_ID, range='History!A:E', valueInputOption='USER_ENTERED', 
             insertDataOption='INSERT_ROWS', body={'values': history_records}
         ).execute(num_retries=3)
-        print(f"[Module] Archived {len(history_records)} quotes to the History tab.")
 
+    # Delete Processed & Rejected Rows
     if blocks_to_delete:
         blocks_to_delete.sort(key=lambda x: x[0], reverse=True)
         delete_requests = []
         for start_r, end_r in blocks_to_delete:
-            delete_requests.append({'deleteDimension': {'range': {'sheetId': bulk_import_gid, 'dimension': 'ROWS', 'startIndex': start_r - 1, 'endIndex': end_r}}})
+            delete_requests.append({'deleteDimension': {'range': {'sheetId': sheet_gid, 'dimension': 'ROWS', 'startIndex': start_r - 1, 'endIndex': end_r}}})
         sheets_service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={'requests': delete_requests}).execute(num_retries=3)
-        print(f"[Module] Cleaned up 'Bulk Import' tab by removing {len(blocks_to_delete)} completed blocks.")
+        print(f"[Module] Cleaned up '{tab_name}' tab by removing {len(blocks_to_delete)} blocks.")
 
 def process_revisions(sheets_service, drive_service, authed_session):
-    stock_map, _ = load_master_stock_map(sheets_service)
-    
     time_limit = (datetime.now(timezone.utc) - timedelta(days=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
     query = f"name contains 'QTN-' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false and modifiedTime > '{time_limit}'"
     
-    files = drive_service.files().list(
-        q=query, 
-        pageSize=5, 
-        orderBy="modifiedTime desc", 
-        fields="files(id, name, parents)"
-    ).execute(num_retries=3).get('files', [])
+    files = drive_service.files().list(q=query, pageSize=5, orderBy="modifiedTime desc", fields="files(id, name, parents)").execute(num_retries=3).get('files', [])
 
     for f in files:
         sheet_id, sheet_name, folder_id = f['id'], f['name'], f.get('parents', [ARCHIVE_FOLDER_ID])[0]
         try:
             time.sleep(2)
             val = sheets_service.spreadsheets().values().get(spreadsheetId=sheet_id, range='Quotation!M4').execute(num_retries=3).get('values', [['']])[0][0]
-            if str(val).strip().upper() not in ('REVISE', 'TRUE', 'YES', '1'): 
-                continue
-        except Exception: 
-            continue
+            if str(val).strip().upper() not in ('REVISE', 'TRUE', 'YES', '1'): continue
+        except Exception: continue
             
         print(f"\n[Revision] Processing '{sheet_name}'...")
-        
         sheet_data = sheets_service.spreadsheets().values().get(spreadsheetId=sheet_id, range='Quotation!A12:J120').execute(num_retries=3).get('values', [])
-        gt_val, words_row = 0, -1
+        gt_val, words_row, last_item_idx, subtotal_idx = 0, -1, -1, -1
         
         for idx, r in enumerate(sheet_data):
             r += [''] * (10 - len(r))
-            if r[1].strip(): sync_item_to_master_stock(sheets_service, stock_map, r[1], r[2], r[4], r[5], r[6])
+            if r[1].strip(): last_item_idx = idx
+                
+            row_text = " ".join([str(cell).upper() for cell in r]).replace(" ", "")
+            if "SUBTOTAL" in row_text: subtotal_idx = idx
             if "GRAND TOTAL" in str(r[8]).upper():
                 try: gt_val = round(float(str(r[9]).replace('₹', '').replace(',', '').strip()))
                 except: pass
@@ -454,13 +450,22 @@ def process_revisions(sheets_service, drive_service, authed_session):
         if gt_val > 0 and words_row > 0:
             sheets_service.spreadsheets().values().batchUpdate(spreadsheetId=sheet_id, body={'valueInputOption': 'USER_ENTERED', 'data': [{'range': f'Quotation!A{words_row}', 'values': [[f"Amount in Words: {get_amount_in_words(gt_val)}"]]}]}).execute(num_retries=3)
 
-        revised_pdf_name = f"{sheet_name.split()[0]} {sheet_name.split()[1] if len(sheet_name.split()) > 1 else 'Client'} Revised.pdf"
         meta = sheets_service.spreadsheets().get(spreadsheetId=sheet_id).execute(num_retries=3)
-        export_sheet_to_pdf_InDrive(sheets_service, drive_service, authed_session, sheet_id, meta['sheets'][0]['properties']['sheetId'], revised_pdf_name, folder_id)
+        quotation_gid = meta['sheets'][0]['properties']['sheetId']
+        
+        if last_item_idx != -1 and subtotal_idx != -1 and subtotal_idx > (last_item_idx + 1):
+            hide_req = {'updateDimensionProperties': {'range': {'sheetId': quotation_gid, 'dimension': 'ROWS', 'startIndex': 12 + last_item_idx, 'endIndex': 11 + subtotal_idx}, 'properties': {'hiddenByUser': True}, 'fields': 'hiddenByUser'}}
+            sheets_service.spreadsheets().batchUpdate(spreadsheetId=sheet_id, body={'requests': [hide_req]}).execute(num_retries=3)
+
+        quote_no = sheet_name.split()[0] if ' ' in sheet_name else "QTN-XXXX"
+        company_part = sheet_name.replace(quote_no, '').split(' - ')[0].strip() or "Client"
+        revised_pdf_name = f"{quote_no} Revised {company_part}.pdf"
+        
+        export_sheet_to_pdf_InDrive(sheets_service, drive_service, authed_session, sheet_id, quotation_gid, revised_pdf_name, folder_id)
 
         now_str = datetime.now().strftime('%d/%m %H:%M')
-        sheets_service.spreadsheets().values().batchUpdate(spreadsheetId=sheet_id, body={'valueInputOption': 'USER_ENTERED', 'data': [{'range': 'Quotation!M4', 'values': [['']]}, {'range': 'Quotation!L5', 'values': [[f'✅ {revised_pdf_name} ready ({now_str})']]}]}).execute(num_retries=3)
-
+        sheets_service.spreadsheets().values().batchUpdate(spreadsheetId=sheet_id, body={'valueInputOption': 'USER_ENTERED', 'data': [{'range': 'Quotation!M4', 'values': [['FALSE']]}, {'range': 'Quotation!L5', 'values': [[f'✅ {revised_pdf_name} ready ({now_str})']]}]}).execute(num_retries=3)
+        
 if __name__ == '__main__':
     print("=== Jai Electricals Quote Manager (Optimized) ===")
     try:
@@ -472,12 +477,13 @@ if __name__ == '__main__':
                 sheets_svc, drive_svc, gmail_svc, session = get_services(force_refresh=True)
             else: raise e
         
-        process_approved_quotes(sheets_svc, drive_svc, gmail_svc, session)
+        process_quotes(sheets_svc, drive_svc, gmail_svc, session, tab_name='Bulk Import')
+        process_quotes(sheets_svc, drive_svc, gmail_svc, session, tab_name='Manual Entry')
         process_revisions(sheets_svc, drive_svc, session)
+        
         print("\n=== Quote Manager Complete ===")
         
     except Exception as e:
         if "429" in str(e) or "Quota" in str(e):
-            print("\n[API Limit] Google's 60-requests-per-minute limit was hit. The bot is safely pausing and will resume on the next cycle.")
-        else:
-            raise e
+            print("\n[API Limit] Google's 60-requests-per-minute limit was hit. The bot is safely pausing.")
+        else: raise e
