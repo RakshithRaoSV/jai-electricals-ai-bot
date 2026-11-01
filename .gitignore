@@ -3,6 +3,7 @@
 client_secret.json
 credentials.json
 token.json
+
 # Python Virtual Environment & Caches
 venv/
 __pycache__/
