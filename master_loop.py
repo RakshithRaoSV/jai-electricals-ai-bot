@@ -12,9 +12,9 @@ os.chdir(BASE_DIR)
 PYTHON_EXEC = os.path.join(BASE_DIR, 'venv', 'Scripts', 'python.exe')
 
 # Configuration
-START_TIME = dt_time(8, 36)      # 9:00 AM
+START_TIME = dt_time(9, 00)      # 9:00 AM
 END_TIME = dt_time(20, 30)      # 8:30 PM
-WORK_DAYS = [0, 1, 2, 3, 4, 5, 6]  # Mon-Sat
+WORK_DAYS = [0, 1, 2, 3, 4, 5]  # Mon-Sat
 CHECK_INTERVAL = 120            # Standard 2 minutes between checks
 
 def run_script(script_name):
