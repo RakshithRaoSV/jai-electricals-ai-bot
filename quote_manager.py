@@ -192,14 +192,17 @@ def _process_single_quote(sheets_service, drive_service, gmail_service, authed_s
         row_num = 11 + idx  
         bp_val = clean_num(item.get('base_price'))
         qty_val = clean_num(item.get('qty'))
-        d_val = clean_num(item.get('discount'))
-        sheet_disc = d_val if d_val > 0 else ""
         
-        net_rate_fmla = f'=IF(B{row_num}="", "", G{row_num})'
-        amt_fmla = f'=IF(B{row_num}="", "", (D{row_num}*G{row_num}) - IF(ISNUMBER(H{row_num}), H{row_num}, 0))'
+        # --- RESTORED PERCENTAGE MATH ---
+        d_val = clean_num(item.get('discount')) # User types 5 for 5%
+        sheet_disc = d_val / 100 if d_val > 0 else "" # Formats correctly as % in Quotation tab
+        
+        net_rate_fmla = f'=IF(B{row_num}="", "", G{row_num} * (1 - IF(ISNUMBER(H{row_num}), H{row_num}, 0)))'
+        amt_fmla = f'=IF(B{row_num}="", "", D{row_num} * I{row_num})'
         
         item_rows.append([idx, str(item.get('official_name', '')).upper(), str(item.get('hsn', '')).upper(), qty_val, str(item.get('uom', '')).upper(), str(item.get('brand', '')).upper(), bp_val, sheet_disc, net_rate_fmla, amt_fmla])
-        python_subtotal += (qty_val * bp_val) - d_val
+        python_subtotal += (qty_val * bp_val) * (1 - (d_val / 100))
+        # --------------------------------
 
     last_row = 11 + len(items)
     frt_val = clean_num(data.get('freight'))
@@ -270,8 +273,8 @@ def _process_single_quote(sheets_service, drive_service, gmail_service, authed_s
     for r_num in range(last_row + 1, new_subtotal_row):
         sno_fill.append([f'=IF(B{r_num}="", "", {r_num}-11)'])
         formula_fill.append([
-            f'=IF(B{r_num}="", "", G{r_num})',
-            f'=IF(B{r_num}="", "", (D{r_num}*G{r_num}) - IF(ISNUMBER(H{r_num}), H{r_num}, 0))'
+            f'=IF(B{r_num}="", "", G{r_num} * (1 - IF(ISNUMBER(H{r_num}), H{r_num}, 0)))',
+            f'=IF(B{r_num}="", "", D{r_num} * I{r_num})'
         ])
         
     if formula_fill:
@@ -368,7 +371,6 @@ def process_quotes(sheets_service, drive_service, gmail_service, authed_session,
     if not approved_batches and not rejected_blocks: 
         return
 
-    # Lock processing UI
     lock_requests = []
     for data in approved_batches.values(): lock_requests.append({'range': f"{tab_name}!R{data['action_row']}", 'values': [['⌛ PROCESSING...']]})
     for r_data in rejected_blocks: lock_requests.append({'range': f"{tab_name}!R{r_data['action_row']}", 'values': [['🗑️ REJECTING...']]})
@@ -380,7 +382,6 @@ def process_quotes(sheets_service, drive_service, gmail_service, authed_session,
     history_records = []
     blocks_to_delete = []
     
-    # Process Approvals
     if approved_batches:
         with ThreadPoolExecutor(max_workers=1) as executor:
             futures = []
@@ -397,19 +398,16 @@ def process_quotes(sheets_service, drive_service, gmail_service, authed_session,
                 except Exception as e:
                     print(f" -> [Error] A worker thread failed: {e}")
 
-    # Process Rejections
     for r_block in rejected_blocks:
         history_records.append([datetime.now().strftime('%d/%m/%Y %H:%M'), "[REJECTED]", r_block['company'], r_block['email'], r_block['po_ref']])
         blocks_to_delete.append((r_block['row_indices'][0], r_block['row_indices'][-1]))
 
-    # Archive to History
     if history_records:
         sheets_service.spreadsheets().values().append(
             spreadsheetId=SPREADSHEET_ID, range='History!A:E', valueInputOption='USER_ENTERED', 
             insertDataOption='INSERT_ROWS', body={'values': history_records}
         ).execute(num_retries=3)
 
-    # Delete Processed & Rejected Rows
     if blocks_to_delete:
         blocks_to_delete.sort(key=lambda x: x[0], reverse=True)
         delete_requests = []
