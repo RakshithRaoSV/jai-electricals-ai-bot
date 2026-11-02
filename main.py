@@ -184,27 +184,29 @@ def extract_items_with_ai(email_text, local_attachment_paths):
             continue 
         
     prompt = """
-    You are an expert technical estimator for an Indian electrical supply distributor (Jai Electricals). 
+    You are an expert technical estimator for an Indian electrical supply distributor (Jai Electricals located in Hosur, Tamil Nadu). 
     Analyze the attached documents (PDFs/Images) and the email text. 
     
     CRITICAL MISSIONS:
-    1. Scan the email signature and text to find the EXACT COMPANY NAME of the sender. 
-    2. Extract EVERY electrical item requested. 
-    3. DATA STANDARDIZATION (CRUCIAL): You must translate messy client abbreviations into clean, professional catalog descriptions for the 'official_name' field. 
-       - Example: "1.5 poly blk" -> "1.5 Sqmm FR PVC Insulated Copper Wire - Black"
-       - Example: "legrand 6a sw" -> "Legrand 6A 1-Way Switch"
-    4. You MUST extract or infer the Brand (e.g., Legrand, Polycab, Finolex, Schneider).
-    5. You MUST determine the correct 4, 6, or 8 digit HSN Code for every single item. If the client didn't provide it, you must use your knowledge base to assign the correct standard Indian HSN code for that electrical category.
+    1. Extract the EXACT COMPANY NAME and FULL ADDRESS of the sender from the email signature or letterhead.
+    2. DETERMINE TAX REGION: If the sender's address is in Tamil Nadu (or if no address is found), you MUST output "LOCAL". If the address is in another Indian state (e.g., Karnataka, Kerala), you MUST output "INTERSTATE".
+    3. Extract EVERY electrical item requested. 
+    4. DATA STANDARDIZATION: Translate messy client abbreviations into clean, professional catalog descriptions for 'official_name'.
+    5. Extract or infer the Brand.
+    6. Determine the correct 4, 6, or 8 digit HSN Code.
 
     Return a JSON list of objects. Each object must have these exact keys:
-    "sender_company" (string, the company name. If none found, return "Client"),
-    "official_name" (string, the clean, professional, standardized item description),
+    "sender_company" (string),
+    "sender_address" (string, the full address. Leave blank if none),
+    "tax_region" (string, "LOCAL" or "INTERSTATE"),
+    "original_request" (string, the messy raw text the client typed),
+    "official_name" (string, the standardized description),
     "qty" (number, default 1),
-    "uom" (string, NOS, MTR, COIL, SET, or LUM. Default "NOS"),
-    "brand" (string, if specified or inferred, else ""),
-    "hsn" (string, MUST provide a valid numerical HSN code),
-    "base_price" (number, if specified in the RFQ, else 0),
-    "discount" (number, if specified, else 0)
+    "uom" (string, NOS, MTR, COIL, SET, or LUM),
+    "brand" (string),
+    "hsn" (string),
+    "base_price" (number),
+    "discount" (number)
     
     Email text:
     """ + email_text
@@ -268,48 +270,56 @@ def process_and_append(sheets_service, gmail_service, rfqs):
         po_ref = rfq['subject'][:50].replace('\n', ' ') 
         source_link = f"TID:{rfq['thread_id']} | MID:{rfq['id']}"
         
-        total_formula = '=IF(ISBLANK(INDIRECT("J"&ROW())), "", (INDIRECT("J"&ROW())*INDIRECT("L"&ROW())) - IF(ISBLANK(INDIRECT("M"&ROW())), 0, INDIRECT("M"&ROW())))'
+        total_formula = '=IF(ISBLANK(INDIRECT("J"&ROW())), "", (INDIRECT("J"&ROW())*INDIRECT("L"&ROW())) * (1 - (IF(ISBLANK(INDIRECT("M"&ROW())), 0, INDIRECT("M"&ROW()))/100)))'
         
-        rows_to_append = []
-        for i, item in enumerate(items):
-            # HEADER-DETAIL LOGIC: Only populate company & action on the first row
-            if i == 0:
-                col_A_contact = contact_str
-                col_C_po = po_ref
-                col_D_source = source_link
-                col_E_status = "NEW RFQ"
-                col_O_freight = "0"
-                col_R_action = "PENDING"
-            else:
-                col_A_contact = ""
-                col_C_po = ""
-                col_D_source = ""
-                col_E_status = ""
-                col_O_freight = ""
-                col_R_action = ""
-                
-            row = [
-                col_A_contact,                 
-                "",                            
-                col_C_po,                      
-                col_D_source,                  
-                col_E_status,                  
-                item.get('official_name') or '', 
-                item.get('official_name') or '', 
-                item.get('brand') or '',       
-                item.get('hsn') or '',         
-                item.get('qty') or 1,          
-                item.get('uom') or 'NOS',      
-                item.get('base_price') or '',  
-                item.get('discount') or '',    
-                total_formula,                 
-                col_O_freight,                 
-                "GST EXTRA",                   
-                "LOCAL",                       
-                col_R_action                   
+        # ==========================================
+        # NEW HEADER-DETAIL LOGIC
+        # ==========================================
+        first_item = items[0]
+        company = first_item.get("sender_company", "Client")
+        address = first_item.get("sender_address", "")
+        tax_region = first_item.get("tax_region", "LOCAL") 
+        
+        # --- BUILD THE HEADER ROW ---
+        header_row = [
+            contact_str,                   # Col A: Contact Info
+            address,                       # Col B: Address
+            po_ref,                        # Col C: PO Ref
+            source_link,                   # Col D: Source Link
+            "NEW RFQ",                     # Col E: Status
+            "",                            # Col F: Client Request (BLANK)
+            "", "", "", "", "", "", "", "",# Col G - N: Item details (BLANK)
+            "0",                           # Col O: Freight
+            "INCLUSIVE",                   # Col P: GST Mode (ONLY IN HEADER)
+            tax_region,                    # Col Q: Tax Region (ONLY IN HEADER)
+            "PENDING"                      # Col R: Action
+        ]
+        
+        rows_to_append = [header_row]
+        
+        # --- BUILD THE ITEM ROWS ---
+        for item in items:
+            item_row = [
+                "", "", "", "", "",               # Cols A - E: (BLANK FOR ITEMS)
+                item.get("original_request", ""), # Col F: Client Request
+                item.get("official_name", ""),    # Col G: Official Name
+                item.get("brand", ""),            # Col H: Brand
+                item.get("hsn", ""),              # Col I: HSN
+                item.get("qty", 1),               # Col J: Qty
+                item.get("uom", "NOS"),           # Col K: UOM
+                item.get("base_price", ""),       # Col L: Unit Price
+                item.get("discount", ""),         # Col M: Discount (%)
+                total_formula,                    # Col N: Total Formula
+                "",                               # Col O: Freight
+                "",                               # Col P: GST Mode (BLANK FOR ITEMS)
+                "",                               # Col Q: Tax Region (BLANK FOR ITEMS)
+                ""                                # Col R: Action (BLANK FOR ITEMS)
             ]
-            rows_to_append.append(row)
-            
+            rows_to_append.append(item_row)
+        # ==========================================
+        # END NEW HEADER-DETAIL LOGIC
+        # ==========================================
+
         if rows_to_append:
             sheets_service.spreadsheets().values().append(
                 spreadsheetId=SPREADSHEET_ID,
@@ -320,7 +330,7 @@ def process_and_append(sheets_service, gmail_service, rfqs):
             ).execute(num_retries=3)
             
         mark_as_read(gmail_service, rfq['id'])
-
+        
 def main():
     print("=== Jai Electricals AI Quoting Engine (High-Speed Mode) ===")
     try:
