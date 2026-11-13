@@ -3,6 +3,7 @@ import base64
 import json
 import re
 import time
+import zipfile
 from dotenv import load_dotenv
 
 from google.auth.transport.requests import Request
@@ -75,29 +76,65 @@ def download_attachments(gmail_service, msg_id, payload, save_dir="temp_attachme
             mimeType = part.get('mimeType', '').lower()
             
             if filename:
-                # Target PDFs, Images, and weird "octet-stream" files that might be PDFs
-                if 'pdf' in mimeType or 'image' in mimeType or 'octet-stream' in mimeType:
-                    
-                    # BULLETPROOF FIX: Force a valid extension so the AI never crashes
-                    if '.' not in filename:
-                        if 'jpeg' in mimeType or 'jpg' in mimeType:
-                            filename += '.jpg'
-                        elif 'png' in mimeType:
-                            filename += '.png'
-                        else:
-                            filename += '.pdf' # Default to PDF for unknown blobs
-                            
-                    if 'body' in part and 'attachmentId' in part['body']:
-                        att_id = part['body']['attachmentId']
-                        print(f"    -> Downloading attachment: {filename}")
-                        att = gmail_service.users().messages().attachments().get(
-                            userId='me', messageId=msg_id, id=att_id).execute()
-                        data = att['data']
-                        file_data = base64.urlsafe_b64decode(data.encode('UTF-8'))
+                # Ignore tiny inline signature icons (< 3KB images with Content-ID)
+                headers = {h['name'].lower(): h['value'] for h in part.get('headers', [])}
+                size = part.get('body', {}).get('size', 0)
+                if 'content-id' in headers and 'image' in mimeType and 0 < size < 3072:
+                    continue
+
+                # Force a valid extension only if missing
+                if '.' not in filename:
+                    if 'jpeg' in mimeType or 'jpg' in mimeType:
+                        filename += '.jpg'
+                    elif 'png' in mimeType:
+                        filename += '.png'
+                    elif 'spreadsheetml' in mimeType or 'xlsx' in mimeType:
+                        filename += '.xlsx'
+                    elif 'ms-excel' in mimeType or 'excel' in mimeType:
+                        filename += '.xls'
+                    elif 'wordprocessingml' in mimeType or 'docx' in mimeType:
+                        filename += '.docx'
+                    elif 'msword' in mimeType:
+                        filename += '.doc'
+                    elif 'csv' in mimeType:
+                        filename += '.csv'
+                    elif 'zip' in mimeType:
+                        filename += '.zip'
+                    elif 'pdf' in mimeType:
+                        filename += '.pdf'
                         
-                        filepath = os.path.join(save_dir, filename)
-                        with open(filepath, 'wb') as f:
-                            f.write(file_data)
+                if 'body' in part and ('attachmentId' in part['body'] or 'data' in part['body']):
+                    print(f"    -> Downloading attachment: {filename} ({mimeType})")
+                    if 'attachmentId' in part['body']:
+                        att_id = part['body']['attachmentId']
+                        att = gmail_service.users().messages().attachments().get(
+                            userId='me', messageId=msg_id, id=att_id).execute(num_retries=3)
+                        data = att['data']
+                    else:
+                        data = part['body']['data']
+                        
+                    file_data = base64.urlsafe_b64decode(data.encode('UTF-8'))
+                    safe_fname = re.sub(r'[\\/*?:"<>|]', '_', filename)
+                    filepath = os.path.join(save_dir, f"{msg_id[:6]}_{safe_fname}")
+                    with open(filepath, 'wb') as f:
+                        f.write(file_data)
+                        
+                    # If the client sent a .zip archive, unpack all files inside it automatically
+                    if filepath.lower().endswith('.zip') and zipfile.is_zipfile(filepath):
+                        try:
+                            with zipfile.ZipFile(filepath, 'r') as zf:
+                                for member in zf.namelist():
+                                    if not member.endswith('/') and not os.path.basename(member).startswith('.'):
+                                        clean_member = re.sub(r'[\\/*?:"<>|]', '_', os.path.basename(member))
+                                        extracted_name = f"{msg_id[:6]}_zip_{clean_member}"
+                                        extracted_path = os.path.join(save_dir, extracted_name)
+                                        with open(extracted_path, 'wb') as ef:
+                                            ef.write(zf.read(member))
+                                        attachments.append(extracted_path)
+                            os.remove(filepath)
+                        except Exception as e:
+                            print(f"    [!] Zip extraction error on {filename}: {e}")
+                    else:
                         attachments.append(filepath)
                         
             if 'parts' in part:
@@ -105,8 +142,188 @@ def download_attachments(gmail_service, msg_id, payload, save_dir="temp_attachme
 
     if 'parts' in payload:
         extract_parts(payload['parts'])
+    else:
+        extract_parts([payload])
         
     return attachments
+
+def parse_local_document(filepath):
+    """Extracts clean tabular/text content from Excel (.xlsx/.xlsm/.xls/.xlsb), Word (.docx), CSV, and text files."""
+    ext = os.path.splitext(filepath)[1].lower()
+    fname = os.path.basename(filepath)
+    
+    # 1. Modern Excel (.xlsx, .xlsm) - Streamed in read_only mode to handle massive 8MB+ files effortlessly
+    if ext in ('.xlsx', '.xlsm'):
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(filepath, data_only=True, read_only=True)
+            extracted_sheets = []
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                rows_text = []
+                for row in ws.iter_rows(values_only=True):
+                    if any(cell is not None and str(cell).strip() != '' for cell in row):
+                        # Trim trailing empty cells on wide sheets
+                        vals = [str(cell).strip().replace('\n', ' ') if cell is not None else "" for cell in row]
+                        while vals and vals[-1] == "":
+                            vals.pop()
+                        if any(vals):
+                            rows_text.append(" | ".join(vals))
+                if rows_text:
+                    extracted_sheets.append(f"--- Sheet: {sheet_name} ---\n" + "\n".join(rows_text))
+            wb.close()
+            return f"\n[EXCEL ATTACHMENT: {fname}]\n" + "\n\n".join(extracted_sheets)
+        except Exception as e:
+            print(f"    [!] openpyxl error on {fname}, trying pandas fallback: {e}")
+            try:
+                import pandas as pd
+                sheets = pd.read_excel(filepath, sheet_name=None)
+                extracted_sheets = []
+                for s_name, df in sheets.items():
+                    df = df.dropna(how='all').dropna(axis=1, how='all')
+                    if not df.empty:
+                        extracted_sheets.append(f"--- Sheet: {s_name} ---\n" + df.to_csv(index=False, sep='|'))
+                return f"\n[EXCEL ATTACHMENT: {fname}]\n" + "\n\n".join(extracted_sheets)
+            except Exception as e2:
+                print(f"    [!] Fallback Excel parse error on {fname}: {e2}")
+                return ""
+
+    # 2. Legacy/Binary/OpenDocument Spreadsheets (.xls, .xlsb, .ods)
+    elif ext in ('.xls', '.xlsb', '.ods'):
+        try:
+            import pandas as pd
+            sheets = pd.read_excel(filepath, sheet_name=None)
+            extracted_sheets = []
+            for s_name, df in sheets.items():
+                df = df.dropna(how='all').dropna(axis=1, how='all')
+                if not df.empty:
+                    extracted_sheets.append(f"--- Sheet: {s_name} ---\n" + df.to_csv(index=False, sep='|'))
+            return f"\n[SPREADSHEET ATTACHMENT: {fname}]\n" + "\n\n".join(extracted_sheets)
+        except Exception as e:
+            print(f"    [!] Spreadsheet parse error on {fname}: {e}")
+            return ""
+
+    # 3. Word Documents (.docx)
+    elif ext == '.docx':
+        try:
+            import docx
+            doc = docx.Document(filepath)
+            parts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+            for table in doc.tables:
+                for row in table.rows:
+                    row_vals = [c.text.strip().replace('\n', ' ') for c in row.cells]
+                    if any(row_vals):
+                        parts.append(" | ".join(row_vals))
+            return f"\n[WORD ATTACHMENT: {fname}]\n" + "\n".join(parts)
+        except Exception as e:
+            print(f"    [!] Word parse error on {fname}: {e}")
+            return ""
+
+    # 4. CSV, TSV, TXT, HTML, XML, JSON, RTF
+    elif ext in ('.csv', '.txt', '.tsv', '.html', '.htm', '.xml', '.json', '.rtf'):
+        try:
+            with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                return f"\n[TEXT/CSV ATTACHMENT: {fname}]\n" + f.read()
+        except Exception as e:
+            print(f"    [!] Text parse error on {fname}: {e}")
+            return ""
+
+    # Return None for PDFs, Images (.jpg, .png, .webp, .heic, .tiff), etc. so they go to Gemini File API
+    return None
+
+def extract_items_with_ai(email_text, local_attachment_paths, is_recovery=False):
+    gemini_files = []
+    parsed_doc_texts = []
+    
+    for path in local_attachment_paths:
+        # 1. Parse Excel / Word / CSV / Text locally into clean tabular text
+        doc_text = parse_local_document(path)
+        if doc_text is not None:
+            if doc_text.strip():
+                print(f"    -> Extracted structured text from {os.path.basename(path)}")
+                parsed_doc_texts.append(doc_text)
+            continue
+
+        # 2. Upload PDFs, Images, and other media to Gemini File API
+        try:
+            print(f"    -> Uploading {os.path.basename(path)} to AI Engine...")
+            uploaded_file = client.files.upload(file=path)
+            gemini_files.append(uploaded_file)
+        except Exception as e:
+            print(f"    [!] Skipping unreadable attachment {os.path.basename(path)} to prevent crash: {e}")
+            continue 
+            
+    combined_email_text = email_text
+    if parsed_doc_texts:
+        combined_email_text += "\n\n" + "\n\n".join(parsed_doc_texts)
+        
+    prompt = """
+    You are an expert technical estimator for an Indian electrical supply distributor (Jai Electricals). 
+    Analyze the attached documents (PDFs/Images/Spreadsheets/Word docs) and the email text. 
+    
+    CRITICAL MISSIONS:
+    1. Scan the email signature, document headers, and text to find the EXACT COMPANY NAME of the sender. 
+    2. Extract EVERY electrical item requested across the email and all attachments. 
+    3. SEGREGATE MIXED ITEMS (STRICT): If a client lists multiple different products on a single line (e.g., "10 nos of 10A switch and socket", "5 pcs 32A and 63A MCB"), you MUST split them into completely separate item objects in the JSON array. Never group distinct products into a single item.
+    4. DATA STANDARDIZATION (CRUCIAL): You must translate messy client abbreviations into clean, professional catalog descriptions for the 'official_name' field. 
+    5. You MUST extract or infer the Brand.
+    6. You MUST determine the correct 4, 6, or 8 digit HSN Code for every single item."""
+    
+    if is_recovery:
+        prompt += """
+    7. RECOVERY MODE: This is a missed email thread. You MUST scan the ENTIRE email history and attachments below and extract the originally requested items. Ignore conversational bumps like "Any update?" or "Please process"."""
+    else:
+        prompt += """
+    7. IGNORE CONVERSATIONS (EXTREMELY IMPORTANT): If the client is just replying to a thread (e.g., "Thanks", "Approved", "What brand?", "Proceed") and is NOT explicitly listing NEW electrical items to quote (and there are no attached RFQ documents), you MUST return an empty list: []. DO NOT extract items from previous emails in the thread."""
+
+    prompt += """
+    Return a JSON list of objects. Each object must have these exact keys:
+    "sender_company" (string, the company name. If no company name is found, extract the personal name of the sender. Do NOT output "Client"),
+    "po_number" (string, extract the explicit PO number if mentioned in the email text, attachment, or subject. Leave empty string "" if none found),
+    "sender_address" (string, the full address. Leave blank if none),
+    "tax_region" (string, "LOCAL" or "INTERSTATE"),
+    "original_request" (string, the messy raw text the client typed),
+    "official_name" (string, the clean, professional, standardized item description),
+    "qty" (number, default 1),
+    "uom" (string, NOS, MTR, COIL, SET, or LUM. Default "NOS"),
+    "brand" (string, if specified or inferred, else ""),
+    "hsn" (string, MUST provide a valid numerical HSN code),
+    "base_price" (string, leave empty string "" if not explicitly specified in RFQ),
+    "discount" (string, leave empty string "" if not explicitly specified)
+    
+    Email and attachment text:
+    """ + combined_email_text
+    
+    contents = [prompt] + gemini_files
+
+    for attempt in range(1, 4):
+        try:
+            print(f" -> [Attempt {attempt}/3] Processing multimodal payload...")
+            response = client.models.generate_content(
+                model='gemini-3.5-flash-lite',
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1 
+                )
+            )
+            raw_text = response.text
+            match = re.search(r'\[.*\]', raw_text, re.DOTALL)
+            items = json.loads(match.group(0)) if match else json.loads(raw_text)
+            
+            for g_file in gemini_files:
+                try:
+                    client.files.delete(name=g_file.name)
+                except Exception:
+                    pass
+                
+            return items
+            
+        except Exception as e:
+            print(f"    [!] AI Error Details: {str(e)}")
+            time.sleep(2)
+            
+    return None
 
 def get_unread_emails(gmail_service):
     print("\n[Module A] Scanning inbox for unread messages...")
@@ -150,7 +367,6 @@ def get_unread_emails(gmail_service):
         
         if any(keyword in sender_lower or keyword in subject_lower for keyword in junk_keywords):
             print(f" -> Skipping automated system email: '{subject}' from {sender}")
-            # Mark it as read instantly so it stops clogging the queue
             gmail_service.users().messages().modify(userId='me', id=msg_id, body={'removeLabelIds': ['UNREAD']}).execute()
             continue
             
@@ -158,9 +374,9 @@ def get_unread_emails(gmail_service):
         def get_text(parts):
             text = ""
             for part in parts:
-                if part['mimeType'] == 'text/plain':
+                if part.get('mimeType') == 'text/plain' and not part.get('filename'):
                     data = part.get('body', {}).get('data', '')
-                    if data: text += base64.urlsafe_b64decode(data).decode('utf-8')
+                    if data: text += base64.urlsafe_b64decode(data).decode('utf-8', errors='ignore')
                 if 'parts' in part:
                     text += get_text(part['parts'])
             return text
@@ -169,7 +385,7 @@ def get_unread_emails(gmail_service):
             body = get_text(payload['parts'])
         else:
             data = payload.get('body', {}).get('data', '')
-            if data: body = base64.urlsafe_b64decode(data).decode('utf-8')
+            if data: body = base64.urlsafe_b64decode(data).decode('utf-8', errors='ignore')
             
         print(f"Loaded RFQ from: {sender}")
         rfqs.append({
@@ -189,86 +405,67 @@ def get_unread_emails(gmail_service):
 def mark_as_read(gmail_service, msg_id):
     gmail_service.users().messages().modify(userId='me', id=msg_id, body={'removeLabelIds': ['UNREAD']}).execute()
 
-def extract_items_with_ai(email_text, local_attachment_paths):
-    gemini_files = []
-    for path in local_attachment_paths:
-        try:
-            print(f"    -> Uploading {os.path.basename(path)} to AI Engine...")
-            uploaded_file = client.files.upload(file=path)
-            gemini_files.append(uploaded_file)
-        except Exception as e:
-            print(f"    [!] Skipping unreadable attachment {os.path.basename(path)} to prevent crash: {e}")
-            continue 
-        
-    prompt = """
-    You are an expert technical estimator for an Indian electrical supply distributor (Jai Electricals). 
-    Analyze the attached documents (PDFs/Images) and the email text. 
-    
-    CRITICAL MISSIONS:
-    1. Scan the email signature and text to find the EXACT COMPANY NAME of the sender. 
-    2. Extract EVERY electrical item requested. 
-    3. DATA STANDARDIZATION (CRUCIAL): You must translate messy client abbreviations into clean, professional catalog descriptions for the 'official_name' field. 
-    4. You MUST extract or infer the Brand.
-    5. You MUST determine the correct 4, 6, or 8 digit HSN Code for every single item. 
-
-    Return a JSON list of objects. Each object must have these exact keys:
-    "sender_company" (string, the company name. If no company name is found, extract the personal name of the sender. Do NOT output "Client"),
-    "original_request" (string, the messy raw text the client typed),
-    "official_name" (string, the clean, professional, standardized item description),
-    "qty" (number, default 1),
-    "uom" (string, NOS, MTR, COIL, SET, or LUM. Default "NOS"),
-    "brand" (string, if specified or inferred, else ""),
-    "hsn" (string, MUST provide a valid numerical HSN code),
-    "base_price" (string, leave empty string "" if not explicitly specified in RFQ),
-    "discount" (string, leave empty string "" if not explicitly specified)
-    
-    Email text:
-    """ + email_text
-    
-    contents = [prompt] + gemini_files
-
-    for attempt in range(1, 4):
-        try:
-            print(f" -> [Attempt {attempt}/3] Processing multimodal payload...")
-            response = client.models.generate_content(
-                model='gemini-3.5-flash-lite',
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1 # Keep it very low so it doesn't hallucinate HSN codes
-                )
-            )
-            raw_text = response.text
-            match = re.search(r'\[.*\]', raw_text, re.DOTALL)
-            items = json.loads(match.group(0)) if match else json.loads(raw_text)
-            
-            for g_file in gemini_files:
-                client.files.delete(name=g_file.name)
-                
-            return items
-            
-        except Exception as e:
-            print(f"    [!] AI Error Details: {str(e)}")
-            time.sleep(2)
-            
-    return None
-
 def process_and_append(sheets_service, gmail_service, rfqs):
     for rfq in rfqs:
         sender = rfq['sender']
         print(f"\nProcessing RFQ from {sender}...")
         
         local_files = download_attachments(gmail_service, rfq['id'], rfq['payload'])
-        full_text = f"Subject: {rfq['subject']}\n\n{rfq['body']}"
         
-        items = extract_items_with_ai(full_text, local_files)
+        # --- EMAIL HISTORY STRIPPER ---
+        history_pattern = re.compile(
+            r'(\nOn\s+.*?\s+wrote:\n|'
+            r'\n-{5,}\s*Original Message\s*-{5,}|'
+            r'\n_{10,}\n|'
+            r'\nFrom:\s*.*?\nSent:\s*|'
+            r'\n>\s*|' 
+            r'\nOn\s+.*?(?:at|@).*?wrote:)',
+            re.IGNORECASE | re.DOTALL
+        )
+        clean_body = history_pattern.split(rfq['body'])[0].strip()
         
+        full_text_clean = f"Subject: {rfq['subject']}\n\n{clean_body}"
+        items = extract_items_with_ai(full_text_clean, local_files, is_recovery=False)
+        
+        if not items:
+            print(" -> [Info] No items found in latest reply. Checking if this is a missed thread...")
+            
+            # 1. Check if it's already sitting in Inbox
+            in_inbox = False
+            try:
+                sheet_res = sheets_service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range='Inbox!D:D').execute(num_retries=3)
+                existing_tids = str(sheet_res.get('values', []))
+                if rfq['thread_id'] in existing_tids:
+                    in_inbox = True
+            except Exception: pass
+            
+            # 2. Check if the bot already quoted this thread
+            bot_replied = False
+            try:
+                thread_data = gmail_service.users().threads().get(userId='me', id=rfq['thread_id']).execute(num_retries=3)
+                for t_msg in thread_data.get('messages', []):
+                    for header in t_msg.get('payload', {}).get('headers', []):
+                        if header['name'].lower() == 'from' and 'quotes' in header['value'].lower():
+                            bot_replied = True
+                            break
+                    if bot_replied: break
+            except Exception: pass
+            
+            if in_inbox:
+                print(" -> [Skip] Thread is already pending in Inbox. Marking as READ.")
+            elif bot_replied:
+                print(" -> [Skip] Bot has already quoted this thread. Marking as READ.")
+            else:
+                print(" -> [Recovery] Missed thread detected! Analyzing full email history...")
+                full_text_history = f"Subject: {rfq['subject']}\n\n{rfq['body']}"
+                items = extract_items_with_ai(full_text_history, local_files, is_recovery=True)
+                
         # Clean up local temporary files
         for file in local_files:
             if os.path.exists(file): os.remove(file)
         
         if not items:
-            print(" -> [!] No parsable items found. Marking as READ.")
+            print(" -> [!] Still no parsable items found. Marking as READ.")
             mark_as_read(gmail_service, rfq['id'])
             continue
             
@@ -277,19 +474,17 @@ def process_and_append(sheets_service, gmail_service, rfqs):
         match = re.search(r'(.*)<(.*)>', sender)
         email = match.group(2).strip() if match else sender.strip()
         
-        # --- NEW: MANUAL FORWARD DETECTOR ---
-        # If jaielectri manually forwards the email, dig into the forwarded body to find the real client
+        # --- MANUAL FORWARD DETECTOR ---
         is_forwarded = 'fwd:' in rfq['subject'].lower() or 'fw:' in rfq['subject'].lower()
         if is_forwarded or 'jaielectri' in email.lower():
-            fwd_match = re.search(r'From:\s*.*?<([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)>', full_text, re.IGNORECASE)
+            fwd_match = re.search(r'From:\s*.*?<([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)>', rfq['body'], re.IGNORECASE)
             if not fwd_match:
-                fwd_match = re.search(r'From:\s*([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)', full_text, re.IGNORECASE)
+                fwd_match = re.search(r'From:\s*([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)', rfq['body'], re.IGNORECASE)
             if fwd_match:
                 email = fwd_match.group(1).strip()
         # -------------------------------------
         
         first_item = items[0]
-        
         # 1. Try to get what the AI found
         ai_company = first_item.get("sender_company", "").strip()
         
@@ -299,11 +494,13 @@ def process_and_append(sheets_service, gmail_service, rfqs):
         else:
             company = ai_company
             
-        contact_str = f"{company}\n{email}"
-        if rfq['cc']: contact_str += f"\nCC: {rfq['cc']}"
+        address_block = f"Company Name: {company}\nEmail: {email}"
+        if rfq['cc']: address_block += f"\nCC: {rfq['cc']}"
+        
+        raw_address = first_item.get('sender_address', '').strip()
+        if raw_address: address_block += f"\n{raw_address}"
             
-        po_ref = rfq['subject'][:50].replace('\n', ' ') 
-        # FIX: Build the complete family tree (TID + MID + REF) to thread for both client and staff
+        po_ref = first_item.get('po_number', '').strip() 
         ref_str = rfq.get('references', '').replace('\n', ' ').replace('\r', ' ')
         source_link = f"TID:{rfq['thread_id']} | MID:{rfq['rfc_message_id']} | REF:{ref_str}"
         
@@ -311,18 +508,19 @@ def process_and_append(sheets_service, gmail_service, rfqs):
         
         rows_to_append = []
         for i, item in enumerate(items):
-            # HEADER LOGIC: Only populate administrative data on the first row
             if i == 0:
-                col_A_contact = contact_str
+                col_A_contact = ""  # Left blank so staff MUST select from Dropdown
+                col_B_address = address_block
                 col_C_po = po_ref
                 col_D_source = source_link
                 col_E_status = "NEW RFQ"
                 col_O_freight = "0"
-                col_P_gst = "INCLUSIVE" 
+                col_P_gst = "GST EXTRA" 
                 col_Q_tax = "LOCAL"
                 col_R_action = "PENDING"
             else:
                 col_A_contact = ""
+                col_B_address = ""
                 col_C_po = ""
                 col_D_source = ""
                 col_E_status = ""
@@ -332,8 +530,8 @@ def process_and_append(sheets_service, gmail_service, rfqs):
                 col_R_action = ""
                 
             row = [
-                col_A_contact,                    # Col A: Contact Info
-                "",                               # Col B: Address (Blank)
+                col_A_contact,                    # Col A: Company Name
+                col_B_address,                    # Col B: Emails & Address
                 col_C_po,                         # Col C: PO Ref
                 col_D_source,                     # Col D: Source Link
                 col_E_status,                     # Col E: Status
@@ -356,7 +554,7 @@ def process_and_append(sheets_service, gmail_service, rfqs):
         if rows_to_append:
             sheets_service.spreadsheets().values().append(
                 spreadsheetId=SPREADSHEET_ID,
-                range='Bulk Import!A:R',
+                range='Inbox!A:R',
                 valueInputOption='USER_ENTERED',
                 insertDataOption='OVERWRITE', 
                 body={'values': rows_to_append}

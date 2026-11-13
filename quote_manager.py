@@ -56,7 +56,7 @@ def get_services(force_refresh=False):
     return build('sheets', 'v4', credentials=creds), build('drive', 'v3', credentials=creds), build('gmail', 'v1', credentials=creds), AuthorizedSession(creds)
 
 def get_or_create_company_folder(drive_service, company_name):
-    safe_name = company_name.replace("'", "\'")
+    safe_name = company_name.replace("'", "\\'")
     query = f"'{ARCHIVE_FOLDER_ID}' in parents and name = '{safe_name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
     res = drive_service.files().list(q=query, fields="files(id, name)").execute(num_retries=3)
     if res.get('files'): return res['files'][0]['id']
@@ -70,7 +70,7 @@ def export_sheet_to_pdf_InDrive(sheets_service, drive_service, authed_session, s
         resp = authed_session.get(export_url, timeout=300)
         if resp.status_code != 200: raise RuntimeError(f"Failed to export PDF: {resp.status_code} {resp.text}")
         pdf_bytes = resp.content
-        safe_pdf_name = pdf_filename.replace("'", "\'")
+        safe_pdf_name = pdf_filename.replace("'", "\\'")
         q = f"'{folder_id}' in parents and name = '{safe_pdf_name}' and trashed = false"
         existing = drive_service.files().list(q=q, fields="files(id)").execute(num_retries=3).get('files', [])
         media = MediaIoBaseUpload(io.BytesIO(pdf_bytes), mimetype='application/pdf', resumable=True)
@@ -84,58 +84,72 @@ def send_quote_email(gmail_service, recipient_email, cc_emails, quote_no, compan
     if not recipient_email or '@' not in recipient_email: return
     msg = EmailMessage()
     
-    # --- NEW: GMAIL SUBJECT MATCHING LOGIC ---
+    # --- GMAIL SUBJECT & HEADER MATCHING LOGIC ---
     original_subject = ""
     if thread_id:
         try:
-            # Safely fetch the exact subject of the original email thread
-            thread_data = gmail_service.users().threads().get(userId='me', id=thread_id, format='metadata', metadataHeaders=['Subject']).execute(num_retries=3)
+            thread_data = gmail_service.users().threads().get(
+                userId='me', id=thread_id, format='metadata', 
+                metadataHeaders=['Subject', 'Message-ID', 'References']
+            ).execute(num_retries=3)
             for t_msg in thread_data.get('messages', []):
                 for header in t_msg.get('payload', {}).get('headers', []):
-                    if header['name'].lower() == 'subject':
+                    h_name = header['name'].lower()
+                    if h_name == 'subject' and not original_subject:
                         original_subject = header['value']
-                        break
-                if original_subject: break
+                    # Auto-heal if the sheet had an old non-RFC hex MID
+                    elif h_name == 'message-id' and ('@' not in message_id):
+                        message_id = header['value']
+                    elif h_name == 'references' and not ref_id:
+                        ref_id = header['value']
         except Exception as e:
-            print(f"    [!] Warning: Could not fetch original thread subject: {e}")
-        except Exception as e: pass
+            print(f"    [!] Warning: Could not fetch original thread metadata: {e}")
             
-    # If we found the original subject, we MUST use it so Gmail threads it properly.
     if original_subject:
         if not original_subject.lower().startswith('re:'):
             original_subject = f"Re: {original_subject}"
         msg['Subject'] = original_subject
     else:
-        # Fallback if no thread is found
         clean_po = po_ref.strip()
         if not clean_po or clean_po.upper() == 'GENERAL':
             subject_tail = f"({company_name})"
         else:
             subject_tail = f"({company_name} - {clean_po})"
-            
         msg['Subject'] = f"Quotation {quote_no} - Jai Electricals {subject_tail}"
         
     msg['From'] = "Jai Electricals <jaielectri.quotes@gmail.com>"
-    msg['To'] = recipient_email
+    msg['To'] = recipient_email.strip()
     
-    all_ccs = [STAFF_EMAIL_ADDRESS]
-    if cc_emails: all_ccs.append(cc_emails)
-    msg['Cc'] = ", ".join(all_ccs)
+    # --- DEDUPLICATE CCs (Prevents Error 69585) ---
+    raw_ccs = [STAFF_EMAIL_ADDRESS]
+    if cc_emails:
+        raw_ccs.extend([c.strip() for c in cc_emails.split(',') if c.strip()])
+        
+    clean_ccs = []
+    # Never CC the primary recipient or the bot itself
+    seen_emails = {recipient_email.strip().lower(), "jaielectri.quotes@gmail.com"}
+    for c in raw_ccs:
+        m = re.search(r'<([^>]+)>', c)
+        addr = m.group(1).strip().lower() if m else c.strip().lower()
+        if '@' in addr and addr not in seen_emails:
+            seen_emails.add(addr)
+            clean_ccs.append(c.strip())
+            
+    if clean_ccs:
+        msg['Cc'] = ", ".join(clean_ccs)
     
-    # Bind the email into the original thread for both the client (ID-1) & staff (ID-2)
-    if thread_id and message_id:
+    # Only bind headers if message_id is a valid RFC Message-ID (contains '@')
+    if thread_id and message_id and '@' in message_id:
         msg['In-Reply-To'] = message_id
-        if ref_id:
+        if ref_id and '@' in ref_id:
             msg['References'] = f"{ref_id} {message_id}"
         else:
             msg['References'] = message_id
     
-    msg.set_content(f"Dear {company_name}\n\nThank you for your inquiry. Please find attached our quotation ({quote_no}) for your requested materials.\n\nBest Regards,\nJAI ELECTRICALS")
+    msg.set_content(f"Dear {company_name},\n\nThank you for your inquiry. Please find attached our quotation ({quote_no}) for your requested materials.\n\nBest Regards,\nJAI ELECTRICALS")
     msg.add_attachment(pdf_bytes, maintype='application', subtype='pdf', filename=pdf_filename)
     
     send_body = {'raw': base64.urlsafe_b64encode(msg.as_bytes()).decode('utf-8')}
-    if thread_id: send_body['threadId'] = thread_id
-        
     gmail_service.users().messages().send(userId='me', body=send_body).execute(num_retries=3)
 
 def get_amount_in_words(amount):
@@ -149,26 +163,53 @@ def clean_num(v):
     return float(m.group()) if m else 0.0
 
 def get_and_increment_quote_number(sheets_service, company_name):
+    import difflib
     result = sheets_service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range='Client Master!A:B').execute()
     rows = result.get('values', [])
     clean_company = company_name.strip()
+    clean_lower = clean_company.lower()
     
-    for i, row in enumerate(rows):
-        if i == 0: continue
-        if len(row) > 0 and row[0].strip().lower() == clean_company.lower():
-            next_quote_num = int(row[1]) if len(row) > 1 else 1000
-            sheets_service.spreadsheets().values().update(
-                spreadsheetId=SPREADSHEET_ID, range=f'Client Master!B{i+1}',
-                valueInputOption='USER_ENTERED', body={'values': [[next_quote_num + 1]]}
-            ).execute()
-            return f"QTN-{next_quote_num}" 
+    existing_companies = [row[0].strip() for row in rows[1:] if len(row) > 0] if len(rows) > 1 else []
+    best_match = None
+    
+    # 1. Exact Match
+    for ext in existing_companies:
+        if clean_lower == ext.lower():
+            best_match = ext
+            break
             
+    # 2. Substring Match (Catches short vs long forms like "TTK" vs "TTK Prestige")
+    if not best_match:
+        for ext in existing_companies:
+            ext_lower = ext.lower()
+            if len(clean_lower) >= 3 and (clean_lower in ext_lower or ext_lower in clean_lower):
+                best_match = ext
+                break
+                
+    # 3. Fuzzy Match for minor typos
+    if not best_match and existing_companies:
+        matches = difflib.get_close_matches(clean_company, existing_companies, n=1, cutoff=0.85)
+        if matches:
+            best_match = matches[0]
+
+    if best_match:
+        for i, row in enumerate(rows):
+            if len(row) > 0 and row[0].strip() == best_match:
+                next_quote_num = int(row[1]) if len(row) > 1 else 1000
+                sheets_service.spreadsheets().values().update(
+                    spreadsheetId=SPREADSHEET_ID, range=f'Client Master!B{i+1}',
+                    valueInputOption='USER_ENTERED', body={'values': [[next_quote_num + 1]]}
+                ).execute()
+                # Return BOTH the quote number and the unified Master Name
+                return f"QTN-{next_quote_num}", best_match 
+                
+    # If truly a new company, add them to the master list
     new_row_index = len(rows) + 1
     sheets_service.spreadsheets().values().update(
         spreadsheetId=SPREADSHEET_ID, range=f'Client Master!A{new_row_index}:B{new_row_index}',
         valueInputOption='USER_ENTERED', body={'values': [[clean_company, 1001]]}
     ).execute()
-    return "QTN-1000"
+    return "QTN-1000", clean_company
 
 def _process_single_quote(sheets_service, drive_service, gmail_service, authed_session, quote_no, data):
     print(f" -> [Worker] Generating PDF for '{data['company']}' (PO: {data['po_ref']})...")
@@ -287,6 +328,20 @@ def _process_single_quote(sheets_service, drive_service, gmail_service, authed_s
         {'range': 'Quotation!M4', 'values': [["FALSE"]]}
     ]
     
+    # --- ADD FREIGHT & TAXES & GRAND TOTAL TO SHEET ---
+    tax_base = f"J{new_subtotal_row}"
+    if freight_row:
+        update_data.append({'range': f'Quotation!I{freight_row}:J{freight_row}', 'values': [["Freight", frt_val]]})
+        tax_base = f"(J{new_subtotal_row}+J{freight_row})"
+        
+    if tax1_row and 'IGST' in tax_reg:
+        update_data.append({'range': f'Quotation!I{tax1_row}:J{tax1_row}', 'values': [["IGST (18%)", f"=IFERROR({tax_base}*0.18, 0)"]]})
+    elif tax1_row:
+        update_data.append({'range': f'Quotation!I{tax1_row}:J{tax1_row}', 'values': [["CGST (9%)", f"=IFERROR({tax_base}*0.09, 0)"]]})
+        update_data.append({'range': f'Quotation!I{tax2_row}:J{tax2_row}', 'values': [["SGST (9%)", f"=IFERROR({tax_base}*0.09, 0)"]]})
+
+    update_data.append({'range': f'Quotation!J{gt_row}', 'values': [[f"=SUM(J{new_subtotal_row}:J{gt_row-1})"]]})
+    
     formula_fill = []
     sno_fill = []
     for r_num in range(last_row + 1, new_subtotal_row):
@@ -308,6 +363,9 @@ def _process_single_quote(sheets_service, drive_service, gmail_service, authed_s
         {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': new_subtotal_row - 1, 'endRowIndex': gt_row, 'startColumnIndex': 9, 'endColumnIndex': 10}, 'cell': {'userEnteredFormat': {'numberFormat': {'type': 'CURRENCY', 'pattern': '\"₹\"#,##0.00'}}}, 'fields': 'userEnteredFormat.numberFormat'}},
         {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 11, 'endRowIndex': last_row, 'startColumnIndex': 7, 'endColumnIndex': 8}, 'cell': {'userEnteredFormat': {'numberFormat': {'type': 'PERCENT', 'pattern': '0%'}}}, 'fields': 'userEnteredFormat.numberFormat'}},
         {'setDataValidation': {'range': {'sheetId': quotation_gid, 'startRowIndex': 3, 'endRowIndex': 4, 'startColumnIndex': 12, 'endColumnIndex': 13}, 'rule': {'condition': {'type': 'BOOLEAN'}, 'showCustomUi': True, 'strict': True}}},
+        
+        # --- NEW: Increase Font Size to 11 for all items and totals for readability ---
+        {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 10, 'endRowIndex': gt_row + 2, 'startColumnIndex': 0, 'endColumnIndex': 10}, 'cell': {'userEnteredFormat': {'textFormat': {'fontSize': 11}}}, 'fields': 'userEnteredFormat.textFormat.fontSize'}},
         
         # --- NEW: Force Text Wrap on the Official Name column (Column B) ---
         {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 11, 'endRowIndex': last_row, 'startColumnIndex': 1, 'endColumnIndex': 2}, 'cell': {'userEnteredFormat': {'wrapStrategy': 'WRAP'}}, 'fields': 'userEnteredFormat.wrapStrategy'}},
@@ -344,14 +402,36 @@ def process_quotes(sheets_service, drive_service, gmail_service, authed_session,
         col_a, address, po_ref, source_link, status, client_req, official_name, brand, hsn, qty, uom, unit_price, discount, total, freight, gst_mode, tax_region, action = row[:18]
         
         if col_a.strip():
-            parts = col_a.split('\n')
-            current_company = parts[0].strip()
-            current_email = parts[1].strip() if len(parts) > 1 else ""
+            # BACKWARD COMPATIBILITY: If staff accidentally pastes multi-line text into Col A
+            parts = col_a.strip().split('\n')
+            current_company = parts[0].strip() # Always take the first line as the Company Name
             
+            current_email = ""
             client_cc_str = ""
-            if len(parts) > 2:
-                cc_parts = [p.replace("CC:", "").strip() for p in parts[2:] if p.upper().startswith("CC:")]
-                if cc_parts: client_cc_str = ", ".join(cc_parts)
+            clean_address_lines = []
+            
+            # 1. Look for emails in Col A (Old format)
+            if len(parts) > 1:
+                for p in parts[1:]:
+                    p_clean = p.strip()
+                    if p_clean.upper().startswith('CC:'):
+                        client_cc_str = p_clean[3:].strip()
+                    elif '@' in p_clean and not current_email:
+                        current_email = p_clean
+
+            # 2. Look for emails in Col B (New format - takes precedence!)
+            for line in address.split('\n'):
+                line_clean = line.strip()
+                if line_clean.upper().startswith("EMAIL:"):
+                    current_email = line_clean[6:].strip()
+                elif line_clean.upper().startswith("CC:"):
+                    client_cc_str = line_clean[3:].strip()
+                elif line_clean.upper().startswith(("COMPANY NAME:", "AI EXTRACTED COMPANY:", "COMPANY:")):
+                    pass  # Skip printing this on the actual PDF quote
+                elif line_clean:
+                    clean_address_lines.append(line_clean)
+                    
+            clean_address = "\n".join(clean_address_lines)
             
             current_po = po_ref.strip() if po_ref.strip() else 'General'
             current_action = action.strip().upper()
@@ -368,7 +448,7 @@ def process_quotes(sheets_service, drive_service, gmail_service, authed_session,
                 current_block_key = f"{current_company}_{current_po}_{i}"
                 current_rejected_block = None
                 approved_batches[current_block_key] = {
-                    'company': current_company, 'email': current_email, 'cc_emails': client_cc_str, 'address': address, 
+                    'company': current_company, 'email': current_email, 'cc_emails': client_cc_str, 'address': clean_address, 
                     'po_ref': current_po, 'freight': freight, 'gst': gst_mode, 'tax_reg': tax_region, 
                     'action_row': i, 'items': [], 'row_indices': [i],
                     'thread_id': current_thread, 'message_id': current_msg, 'ref_id': current_ref
@@ -419,7 +499,8 @@ def process_quotes(sheets_service, drive_service, gmail_service, authed_session,
         with ThreadPoolExecutor(max_workers=1) as executor:
             futures = []
             for index, (key, data) in enumerate(approved_batches.items()):
-                quote_no = get_and_increment_quote_number(sheets_service, data['company'])
+                quote_no, unified_company = get_and_increment_quote_number(sheets_service, data['company'])
+                data['company'] = unified_company
                 futures.append(executor.submit(_process_single_quote, sheets_service, drive_service, gmail_service, authed_session, quote_no, data))
                 time.sleep(1)
                 
@@ -508,7 +589,7 @@ if __name__ == '__main__':
                 sheets_svc, drive_svc, gmail_svc, session = get_services(force_refresh=True)
             else: raise e
         
-        process_quotes(sheets_svc, drive_svc, gmail_svc, session, tab_name='Bulk Import')
+        process_quotes(sheets_svc, drive_svc, gmail_svc, session, tab_name='Inbox')
         process_quotes(sheets_svc, drive_svc, gmail_svc, session, tab_name='Manual Entry')
         process_revisions(sheets_svc, drive_svc, session)
         
