@@ -364,13 +364,19 @@ def _process_single_quote(sheets_service, drive_service, gmail_service, authed_s
         {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 11, 'endRowIndex': last_row, 'startColumnIndex': 7, 'endColumnIndex': 8}, 'cell': {'userEnteredFormat': {'numberFormat': {'type': 'PERCENT', 'pattern': '0%'}}}, 'fields': 'userEnteredFormat.numberFormat'}},
         {'setDataValidation': {'range': {'sheetId': quotation_gid, 'startRowIndex': 3, 'endRowIndex': 4, 'startColumnIndex': 12, 'endColumnIndex': 13}, 'rule': {'condition': {'type': 'BOOLEAN'}, 'showCustomUi': True, 'strict': True}}},
         
-        # --- NEW: Increase Font Size to 11 for all items and totals for readability ---
-        {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 10, 'endRowIndex': gt_row + 2, 'startColumnIndex': 0, 'endColumnIndex': 10}, 'cell': {'userEnteredFormat': {'textFormat': {'fontSize': 11}}}, 'fields': 'userEnteredFormat.textFormat.fontSize'}},
+        # --- UPGRADED: Increase Font Size to 12 for the 'To' Address Block ---
+        {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 5, 'endRowIndex': 9, 'startColumnIndex': 0, 'endColumnIndex': 10}, 'cell': {'userEnteredFormat': {'textFormat': {'fontSize': 12}}}, 'fields': 'userEnteredFormat.textFormat.fontSize'}},
+        
+        # --- UPGRADED: Increase Font Size to 12 for all items, headers, totals, and footer ---
+        {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 10, 'endRowIndex': gt_row + 15, 'startColumnIndex': 0, 'endColumnIndex': 10}, 'cell': {'userEnteredFormat': {'textFormat': {'fontSize': 12}}}, 'fields': 'userEnteredFormat.textFormat.fontSize'}},
+        
+        # --- UPGRADED: Add spacious padding to cells to naturally increase row heights ---
+        {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 10, 'endRowIndex': gt_row + 5, 'startColumnIndex': 0, 'endColumnIndex': 10}, 'cell': {'userEnteredFormat': {'padding': {'top': 8, 'bottom': 8, 'left': 5, 'right': 5}}}, 'fields': 'userEnteredFormat.padding'}},
         
         # --- NEW: Force Text Wrap on the Official Name column (Column B) ---
         {'repeatCell': {'range': {'sheetId': quotation_gid, 'startRowIndex': 11, 'endRowIndex': last_row, 'startColumnIndex': 1, 'endColumnIndex': 2}, 'cell': {'userEnteredFormat': {'wrapStrategy': 'WRAP'}}, 'fields': 'userEnteredFormat.wrapStrategy'}},
         
-        # --- NEW: Dynamically adjust the row height to fit the wrapped text ---
+        # --- NEW: Dynamically adjust the row height to fit the wrapped text and new padding ---
         {'autoResizeDimensions': {'dimensions': {'sheetId': quotation_gid, 'dimension': 'ROWS', 'startIndex': 11, 'endIndex': last_row}}}
     ]
     sheets_service.spreadsheets().batchUpdate(spreadsheetId=new_sheet_id, body={'requests': post_reqs}).execute(num_retries=3)
@@ -471,6 +477,14 @@ def process_quotes(sheets_service, drive_service, gmail_service, authed_session,
                 current_block_key = None 
                 current_rejected_block = None
                 
+        # --- NEW SAFEGUARD: STOP ITEM STEALING ---
+        # If Col A is blank, but Col B (Address) or Col D (Source Link) has data, 
+        # this is the header of a NEW unassigned quote. We MUST sever the previous block key.
+        elif address.strip() or source_link.strip() or status.strip() == 'NEW RFQ':
+            current_block_key = None
+            current_rejected_block = None
+        # -----------------------------------------
+            
         elif current_block_key and (client_req.strip() or official_name.strip()):
             approved_batches[current_block_key]['items'].append({
                 'official_name': official_name.strip(), 'qty': qty, 'uom': uom, 'discount': discount, 
