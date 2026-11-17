@@ -146,7 +146,7 @@ def send_quote_email(gmail_service, recipient_email, cc_emails, quote_no, compan
         else:
             msg['References'] = message_id
     
-    msg.set_content(f"Dear {company_name},\n\nThank you for your inquiry. Please find attached our quotation ({quote_no}) for your requested materials.\n\nBest Regards,\nJAI ELECTRICALS")
+    msg.set_content(f"Dear {company_name},\n\nThank you for your inquiry. Please find attached our quotation ({quote_no}) for your requested materials.\n\nWe value your business! If you are satisfied with our service, we would greatly appreciate a quick Google review: https://g.page/r/Cd0S_likLQaTEBM/review\n\nBest Regards,\nJAI ELECTRICALS")
     msg.add_attachment(pdf_bytes, maintype='application', subtype='pdf', filename=pdf_filename)
     
     send_body = {'raw': base64.urlsafe_b64encode(msg.as_bytes()).decode('utf-8')}
