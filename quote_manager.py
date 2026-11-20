@@ -117,23 +117,27 @@ def send_quote_email(gmail_service, recipient_email, cc_emails, quote_no, compan
             subject_tail = f"({company_name} - {clean_po})"
         msg['Subject'] = f"Quotation {quote_no} - Jai Electricals {subject_tail}"
         
+    email_pattern = r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+'
+    to_match = re.search(email_pattern, recipient_email)
+    if not to_match: return
+    clean_to = to_match.group(0).strip()
+
     msg['From'] = "Jai Electricals <jaielectri.quotes@gmail.com>"
-    msg['To'] = recipient_email.strip()
+    msg['To'] = clean_to
     
-    # --- DEDUPLICATE CCs (Prevents Error 69585) ---
+    # --- EXTRACT & DEDUPLICATE CCs (Immune to commas/quotes in display names) ---
     raw_ccs = [STAFF_EMAIL_ADDRESS]
     if cc_emails:
-        raw_ccs.extend([c.strip() for c in cc_emails.split(',') if c.strip()])
+        raw_ccs.extend(re.findall(email_pattern, cc_emails))
         
     clean_ccs = []
     # Never CC the primary recipient or the bot itself
-    seen_emails = {recipient_email.strip().lower(), "jaielectri.quotes@gmail.com"}
-    for c in raw_ccs:
-        m = re.search(r'<([^>]+)>', c)
-        addr = m.group(1).strip().lower() if m else c.strip().lower()
-        if '@' in addr and addr not in seen_emails:
-            seen_emails.add(addr)
-            clean_ccs.append(c.strip())
+    seen_emails = {clean_to.lower(), "jaielectri.quotes@gmail.com"}
+    for addr in raw_ccs:
+        addr_lower = addr.strip().lower()
+        if addr_lower not in seen_emails:
+            seen_emails.add(addr_lower)
+            clean_ccs.append(addr.strip())
             
     if clean_ccs:
         msg['Cc'] = ", ".join(clean_ccs)
