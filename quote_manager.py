@@ -150,7 +150,18 @@ def send_quote_email(gmail_service, recipient_email, cc_emails, quote_no, compan
         else:
             msg['References'] = message_id
     
-    msg.set_content(f"Dear {company_name},\n\nThank you for your inquiry. Please find attached our quotation ({quote_no}) for your requested materials.\n\nWe value your business! If you are satisfied with our service, we would greatly appreciate a quick Google review: https://g.page/r/Cd0S_likLQaTEBM/review\n\nBest Regards,\nJAI ELECTRICALS")
+    msg['Reply-To'] = STAFF_EMAIL_ADDRESS
+    po_note = f" (Ref: {po_ref.strip()})" if po_ref and po_ref.strip().upper() != 'GENERAL' else ""
+    msg.set_content(
+        f"Dear {company_name} Team,\n\n"
+        f"Thank you for your inquiry. Please find attached our quotation {quote_no}{po_note} for your requested materials.\n\n"
+        f"Please let us know if you need any clarifications or revisions.\n\n"
+        f"Best Regards,\n"
+        f"Jai Electricals\n"
+        f"24-2/1-M, VM Shopping Complex, Old Bangalore Road, Hosur - 635109\n"
+        f"Phone: 9585577966 | Email: jaielectri@gmail.com\n"
+        f"GSTIN: 33AHVPRO121M1Z3"
+    )
     msg.add_attachment(pdf_bytes, maintype='application', subtype='pdf', filename=pdf_filename)
     
     send_body = {'raw': base64.urlsafe_b64encode(msg.as_bytes()).decode('utf-8')}
