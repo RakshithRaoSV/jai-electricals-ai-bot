@@ -457,50 +457,63 @@ def process_and_append(sheets_service, gmail_service, rfqs):
         sender = rfq['sender']
         print(f"\nProcessing RFQ from {sender}...")
 
-        # 1. Skip immediately if this thread is already pending in Inbox
-        if rfq['thread_id'] in existing_tids:
-            print(" -> [Skip] Thread is already pending in Inbox. Marking as READ.")
-            mark_as_read(gmail_service, rfq['id'])
-            continue
-
-        # 2. Skip immediately if quotes@jaigroups.online already sent a quote in this thread
-        bot_replied = False
-        try:
-            thread_data = gmail_service.users().threads().get(
-                userId='me', id=rfq['thread_id'], format='metadata', metadataHeaders=['From']
-            ).execute(num_retries=3)
-            for t_msg in thread_data.get('messages', []):
-                for header in t_msg.get('payload', {}).get('headers', []):
-                    if header['name'].lower() == 'from' and 'quotes' in header['value'].lower():
-                        bot_replied = True
+        # 1. Check if this thread is already pending in Inbox or already quoted by the bot
+        in_inbox = rfq['thread_id'] in existing_tids
+        bot_replied = "please find attached our quotation qtn-" in rfq['body'].lower()
+        if not bot_replied:
+            try:
+                thread_data = gmail_service.users().threads().get(
+                    userId='me', id=rfq['thread_id'], format='metadata', metadataHeaders=['From']
+                ).execute(num_retries=3)
+                for t_msg in thread_data.get('messages', []):
+                    for header in t_msg.get('payload', {}).get('headers', []):
+                        if header['name'].lower() == 'from' and 'quotes' in header['value'].lower():
+                            bot_replied = True
+                            break
+                    if bot_replied:
                         break
-                if bot_replied:
-                    break
-        except Exception:
-            pass
-
-        if bot_replied or "please find attached our quotation qtn-" in rfq['body'].lower():
-            print(" -> [Skip] Bot has already quoted this thread. Marking as READ.")
-            mark_as_read(gmail_service, rfq['id'])
-            continue
+            except Exception:
+                pass
 
         local_files = download_attachments(gmail_service, rfq['id'], rfq['payload'])
-        
-        # --- EMAIL HISTORY STRIPPER ---
-        history_pattern = re.compile(
-            r'(\nOn\s+.*?\s+wrote:\n|'
-            r'\n-{5,}\s*Original Message\s*-{5,}|'
-            r'\n_{10,}\n|'
-            r'\nFrom:\s*.*?\nSent:\s*|'
-            r'\n>\s*|' 
-            r'\nOn\s+.*?(?:at|@).*?wrote:)',
-            re.IGNORECASE | re.DOTALL
-        )
-        clean_body = history_pattern.split(rfq['body'])[0].strip()
-        
-        full_text_clean = f"Subject: {rfq['subject']}\n\n{clean_body}"
+
+        # --- EMAIL HISTORY STRIPPER (handles \r\n, Gmail, Outlook, and own quotes) ---
+        normalized_body = rfq['body'].replace('\r\n', '\n').replace('\r', '\n')
+        is_forwarded = 'fwd:' in rfq['subject'].lower() or 'fw:' in rfq['subject'].lower()
+
+        if is_forwarded and not bot_replied and not in_inbox:
+            clean_body = normalized_body.strip()
+        else:
+            history_pattern = re.compile(
+                r'(\n\s*On\s+.+?\bwrote:\s*\n?'
+                r'|\n\s*-{2,}\s*Original Message\s*-{2,}'
+                r'|\n\s*_{5,}\s*\n'
+                r'|\n\s*From:\s*.*?\n\s*(?:Sent|Date):\s*'
+                r'|\n\s*>\s*'
+                r'|Thank you for your inquiry\.\s*Please find attached our quotation)',
+                re.IGNORECASE | re.DOTALL
+            )
+            clean_body = history_pattern.split(normalized_body)[0].strip()
+
+        # Skip Gemini completely if a reply on an existing/quoted thread has no new text or attachment
+        if (bot_replied or in_inbox) and not clean_body and not local_files:
+            print(" -> [Skip] Empty reply on an already-handled thread. Marking as READ.")
+            mark_as_read(gmail_service, rfq['id'])
+            continue
+
+        if bot_replied or in_inbox:
+            full_text_clean = (
+                f"Subject: {rfq['subject']}\n"
+                f"[NOTE: Earlier items in this thread were ALREADY quoted or are already pending. "
+                f"ONLY extract items if this new message or attachment explicitly requests NEW items to quote. "
+                f"If the client is only replying with thanks, PO confirmation, follow-up, or discount/revision discussion, return [].]\n\n"
+                f"{clean_body}"
+            )
+        else:
+            full_text_clean = f"Subject: {rfq['subject']}\n\n{clean_body}"
+
         items = extract_items_with_ai(full_text_clean, local_files, is_recovery=False)
-        
+
         if items is None:
             for file in local_files:
                 if os.path.exists(file): os.remove(file)
@@ -508,33 +521,10 @@ def process_and_append(sheets_service, gmail_service, rfqs):
             continue
 
         if len(items) == 0:
-            print(" -> [Info] No items found in latest reply. Checking if this is a missed thread...")
-            
-            # 1. Check if it's already sitting in Inbox
-            in_inbox = False
-            try:
-                sheet_res = sheets_service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range='Inbox!D:D').execute(num_retries=3)
-                existing_tids = str(sheet_res.get('values', []))
-                if rfq['thread_id'] in existing_tids:
-                    in_inbox = True
-            except Exception: pass
-            
-            # 2. Check if the bot already quoted this thread
-            bot_replied = False
-            try:
-                thread_data = gmail_service.users().threads().get(userId='me', id=rfq['thread_id']).execute(num_retries=3)
-                for t_msg in thread_data.get('messages', []):
-                    for header in t_msg.get('payload', {}).get('headers', []):
-                        if header['name'].lower() == 'from' and 'quotes' in header['value'].lower():
-                            bot_replied = True
-                            break
-                    if bot_replied: break
-            except Exception: pass
-            
             if in_inbox:
-                print(" -> [Skip] Thread is already pending in Inbox. Marking as READ.")
+                print(" -> [Skip] Thread is already pending in Inbox (no new items). Marking as READ.")
             elif bot_replied:
-                print(" -> [Skip] Bot has already quoted this thread. Marking as READ.")
+                print(" -> [Skip] Conversational reply on already-quoted thread (no new items). Marking as READ.")
             else:
                 print(" -> [Recovery] Missed thread detected! Analyzing full email history...")
                 full_text_history = f"Subject: {rfq['subject']}\n\n{rfq['body']}"
