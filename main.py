@@ -76,6 +76,11 @@ def download_attachments(gmail_service, msg_id, payload, save_dir="temp_attachme
             mimeType = part.get('mimeType', '').lower()
             
             if filename:
+                # Skip our own sent quotation PDFs if bounced back in a reply/forward
+                if filename.lower().startswith('qtn-') and filename.lower().endswith('.pdf'):
+                    print(f"    -> Skipping own quotation PDF: {filename}")
+                    continue
+
                 # Ignore tiny inline signature icons (< 3KB images with Content-ID)
                 headers = {h['name'].lower(): h['value'] for h in part.get('headers', [])}
                 size = part.get('body', {}).get('size', 0)
@@ -252,31 +257,49 @@ def extract_items_with_ai(email_text, local_attachment_paths, is_recovery=False)
         except Exception as e:
             print(f"    [!] Skipping unreadable attachment {os.path.basename(path)} to prevent crash: {e}")
             continue 
-            
-    combined_email_text = email_text
+
+    # Build text chunks (30 rows per chunk for large spreadsheets so JSON never truncates)
+    text_chunks = []
     if parsed_doc_texts:
-        combined_email_text += "\n\n" + "\n\n".join(parsed_doc_texts)
-        
-    prompt = """
-    You are an expert technical estimator for an Indian electrical supply distributor (Jai Electricals). 
+        all_doc_lines = [line for line in "\n".join(parsed_doc_texts).splitlines() if line.strip()]
+        chunk_size = 30
+        if len(all_doc_lines) > chunk_size:
+            header_only = "\n".join(email_text.splitlines()[:5])
+            for i in range(0, len(all_doc_lines), chunk_size):
+                chunk_text = "\n".join(all_doc_lines[i:i + chunk_size])
+                part_no = (i // chunk_size) + 1
+                if part_no == 1:
+                    text_chunks.append(f"{email_text}\n\n[ATTACHMENT PART 1]\n{chunk_text}")
+                else:
+                    text_chunks.append(
+                        f"Context header only (DO NOT re-extract email body items):\n{header_only}"
+                        f"\n\n[ATTACHMENT PART {part_no} — extract ONLY items from this block]\n{chunk_text}"
+                    )
+        else:
+            text_chunks.append(email_text + "\n\n" + "\n\n".join(parsed_doc_texts))
+    else:
+        text_chunks.append(email_text)
+
+    base_prompt = """
+    You are an expert technical estimator for an Indian industrial electrical, hardware, plumbing, carpentry, and M&E tools distributor (Jai Group: Jai Electricals & Jai Hardware). 
     Analyze the attached documents (PDFs/Images/Spreadsheets/Word docs) and the email text. 
     
     CRITICAL MISSIONS:
-    1. Scan the email signature, document headers, and text to find the EXACT COMPANY NAME of the sender. 
-    2. Extract EVERY electrical item requested across the email and all attachments. 
-    3. SEGREGATE MIXED ITEMS (STRICT): If a client lists multiple different products on a single line (e.g., "10 nos of 10A switch and socket", "5 pcs 32A and 63A MCB"), you MUST split them into completely separate item objects in the JSON array. Never group distinct products into a single item.
-    4. DATA STANDARDIZATION (CRUCIAL): You must translate messy client abbreviations into clean, professional catalog descriptions for the 'official_name' field. 
-    5. You MUST extract or infer the Brand.
-    6. You MUST determine the correct 4, 6, or 8 digit HSN Code for every single item."""
+1. Scan the email signature, document headers, and text to find the EXACT COMPANY NAME of the sender. 
+2. Extract EVERY requested item across the email and all attachments — including electrical, hardware, plumbing spares, carpentry spares, fasteners, adhesives, paints, batteries, and M&E tools. Do NOT skip non-electrical maintenance items.
+3. SEGREGATE MIXED ITEMS (STRICT): If a client lists multiple different products on a single line (e.g., "10 nos of 10A switch and socket", "5 pcs 32A and 63A MCB"), you MUST split them into completely separate item objects in the JSON array. Never group distinct products into a single item.
+4. DATA STANDARDIZATION (CRUCIAL): You must translate messy client abbreviations into clean, professional catalog descriptions for the 'official_name' field. 
+5. You MUST extract or infer the Brand.
+6. You MUST determine the correct 4, 6, or 8 digit HSN Code for every single item."""
     
     if is_recovery:
-        prompt += """
-    7. RECOVERY MODE: This is a missed email thread. You MUST scan the ENTIRE email history and attachments below and extract the originally requested items. Ignore conversational bumps like "Any update?" or "Please process"."""
+        base_prompt += """
+7. RECOVERY MODE: This is a missed email thread. You MUST scan the ENTIRE email history and attachments below and extract the originally requested items. Ignore conversational bumps like "Any update?" or "Please process"."""
     else:
-        prompt += """
-    7. IGNORE CONVERSATIONS (EXTREMELY IMPORTANT): If the client is just replying to a thread (e.g., "Thanks", "Approved", "What brand?", "Proceed") and is NOT explicitly listing NEW electrical items to quote (and there are no attached RFQ documents), you MUST return an empty list: []. DO NOT extract items from previous emails in the thread."""
+        base_prompt += """
+7. IGNORE CONVERSATIONS (EXTREMELY IMPORTANT): ONLY return an empty list [] if there are NO attached RFQ documents AND the client is merely replying with conversational text (e.g., "Thanks", "Approved", "What brand?", "Proceed") without listing new items. If an attachment contains an item list, you MUST extract all items from it."""
 
-    prompt += """
+    base_prompt += """
     Return a JSON list of objects. Each object must have these exact keys:
     "sender_company" (string, the company name. If no company name is found, extract the personal name of the sender. Do NOT output "Client"),
     "po_number" (string, extract the explicit PO number if mentioned in the email text, attachment, or subject. Leave empty string "" if none found),
@@ -285,45 +308,60 @@ def extract_items_with_ai(email_text, local_attachment_paths, is_recovery=False)
     "original_request" (string, the messy raw text the client typed),
     "official_name" (string, the clean, professional, standardized item description),
     "qty" (number, default 1),
-    "uom" (string, NOS, MTR, COIL, SET, or LUM. Default "NOS"),
+    "uom" (string, NOS, MTR, COIL, SET, BOX, KG, LTR, or LUM. Default "NOS"),
     "brand" (string, if specified or inferred, else ""),
     "hsn" (string, MUST provide a valid numerical HSN code),
     "base_price" (string, leave empty string "" if not explicitly specified in RFQ),
     "discount" (string, leave empty string "" if not explicitly specified)
     
     Email and attachment text:
-    """ + combined_email_text
-    
-    contents = [prompt] + gemini_files
+    """
 
-    for attempt in range(1, 4):
-        try:
-            print(f" -> [Attempt {attempt}/3] Processing multimodal payload...")
-            response = client.models.generate_content(
-                model='gemini-3.5-flash-lite',
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1 
-                )
-            )
-            raw_text = response.text
-            match = re.search(r'\[.*\]', raw_text, re.DOTALL)
-            items = json.loads(match.group(0)) if match else json.loads(raw_text)
-            
-            for g_file in gemini_files:
+    models_to_try = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash']
+    backoff_delays = [5, 15, 25]
+    all_extracted_items = []
+
+    try:
+        for idx, chunk in enumerate(text_chunks):
+            prompt = base_prompt + chunk
+            # Only attach binary Gemini files (PDFs/Images) on the first chunk
+            contents = [prompt] + (gemini_files if idx == 0 else [])
+            chunk_items = None
+
+            for attempt in range(1, 4):
+                model_name = models_to_try[attempt - 1]
                 try:
-                    client.files.delete(name=g_file.name)
-                except Exception:
-                    pass
-                
-            return items
-            
-        except Exception as e:
-            print(f"    [!] AI Error Details: {str(e)}")
-            time.sleep(2)
-            
-    return None
+                    batch_label = f" (Batch {idx + 1}/{len(text_chunks)})" if len(text_chunks) > 1 else ""
+                    print(f" -> [Attempt {attempt}/3 | {model_name}]{batch_label} Processing multimodal payload...")
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.1,
+                            max_output_tokens=8192
+                        )
+                    )
+                    raw_text = response.text
+                    match = re.search(r'\[.*\]', raw_text, re.DOTALL)
+                    chunk_items = json.loads(match.group(0)) if match else json.loads(raw_text)
+                    break
+                except Exception as e:
+                    print(f"    [!] AI Error Details ({model_name}): {str(e)}")
+                    if attempt < 3:
+                        time.sleep(backoff_delays[attempt - 1])
+
+            if chunk_items is None:
+                return None  # API failed — signal caller to keep email UNREAD
+            all_extracted_items.extend(chunk_items)
+
+        return all_extracted_items
+    finally:
+        for g_file in gemini_files:
+            try:
+                client.files.delete(name=g_file.name)
+            except Exception:
+                pass
 
 def get_unread_emails(gmail_service):
     print("\n[Module A] Scanning inbox for unread messages...")
@@ -363,7 +401,7 @@ def get_unread_emails(gmail_service):
         sender_lower = sender.lower()
         subject_lower = subject.lower()
         
-        junk_keywords = ['no-reply', 'noreply', 'google.com', 'security alert', 'delivery status', 'mailer-daemon']
+        junk_keywords = ['no-reply', 'noreply', 'google.com', 'security alert', 'delivery status', 'mailer-daemon', 'quotes@jaigroups.online']
         
         if any(keyword in sender_lower or keyword in subject_lower for keyword in junk_keywords):
             print(f" -> Skipping automated system email: '{subject}' from {sender}")
@@ -406,10 +444,46 @@ def mark_as_read(gmail_service, msg_id):
     gmail_service.users().messages().modify(userId='me', id=msg_id, body={'removeLabelIds': ['UNREAD']}).execute()
 
 def process_and_append(sheets_service, gmail_service, rfqs):
+    existing_tids = ""
+    try:
+        sheet_res = sheets_service.spreadsheets().values().get(
+            spreadsheetId=SPREADSHEET_ID, range='Inbox!D:D'
+        ).execute(num_retries=3)
+        existing_tids = str(sheet_res.get('values', []))
+    except Exception:
+        pass
+
     for rfq in rfqs:
         sender = rfq['sender']
         print(f"\nProcessing RFQ from {sender}...")
-        
+
+        # 1. Skip immediately if this thread is already pending in Inbox
+        if rfq['thread_id'] in existing_tids:
+            print(" -> [Skip] Thread is already pending in Inbox. Marking as READ.")
+            mark_as_read(gmail_service, rfq['id'])
+            continue
+
+        # 2. Skip immediately if quotes@jaigroups.online already sent a quote in this thread
+        bot_replied = False
+        try:
+            thread_data = gmail_service.users().threads().get(
+                userId='me', id=rfq['thread_id'], format='metadata', metadataHeaders=['From']
+            ).execute(num_retries=3)
+            for t_msg in thread_data.get('messages', []):
+                for header in t_msg.get('payload', {}).get('headers', []):
+                    if header['name'].lower() == 'from' and 'quotes' in header['value'].lower():
+                        bot_replied = True
+                        break
+                if bot_replied:
+                    break
+        except Exception:
+            pass
+
+        if bot_replied or "please find attached our quotation qtn-" in rfq['body'].lower():
+            print(" -> [Skip] Bot has already quoted this thread. Marking as READ.")
+            mark_as_read(gmail_service, rfq['id'])
+            continue
+
         local_files = download_attachments(gmail_service, rfq['id'], rfq['payload'])
         
         # --- EMAIL HISTORY STRIPPER ---
@@ -427,7 +501,13 @@ def process_and_append(sheets_service, gmail_service, rfqs):
         full_text_clean = f"Subject: {rfq['subject']}\n\n{clean_body}"
         items = extract_items_with_ai(full_text_clean, local_files, is_recovery=False)
         
-        if not items:
+        if items is None:
+            for file in local_files:
+                if os.path.exists(file): os.remove(file)
+            print(" -> [!] AI service error (e.g., 503). Leaving email UNREAD to retry next cycle.")
+            continue
+
+        if len(items) == 0:
             print(" -> [Info] No items found in latest reply. Checking if this is a missed thread...")
             
             # 1. Check if it's already sitting in Inbox
@@ -463,8 +543,12 @@ def process_and_append(sheets_service, gmail_service, rfqs):
         # Clean up local temporary files
         for file in local_files:
             if os.path.exists(file): os.remove(file)
+
+        if items is None:
+            print(" -> [!] AI service error during recovery (e.g., 503). Leaving email UNREAD to retry next cycle.")
+            continue
         
-        if not items:
+        if len(items) == 0:
             print(" -> [!] Still no parsable items found. Marking as READ.")
             mark_as_read(gmail_service, rfq['id'])
             continue
@@ -515,8 +599,8 @@ def process_and_append(sheets_service, gmail_service, rfqs):
                 col_D_source = source_link
                 col_E_status = "NEW RFQ"
                 col_O_freight = "0"
-                col_P_gst = "GST EXTRA" 
-                col_Q_tax = "LOCAL"
+                col_P_gst = "WITH GST" 
+                col_Q_tax = "INTERSTATE" if "INTERSTATE" in str(item.get('tax_region', '')).upper() else "LOCAL"
                 col_R_action = "PENDING"
             else:
                 col_A_contact = ""
@@ -560,6 +644,7 @@ def process_and_append(sheets_service, gmail_service, rfqs):
                 body={'values': rows_to_append}
             ).execute(num_retries=3)
             
+        existing_tids += f" {rfq['thread_id']}"
         mark_as_read(gmail_service, rfq['id'])
 
 def main():
