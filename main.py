@@ -317,7 +317,7 @@ def extract_items_with_ai(email_text, local_attachment_paths, is_recovery=False)
     Email and attachment text:
     """
 
-    models_to_try = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash']
+    models_to_try = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']
     backoff_delays = [5, 15, 25]
     all_extracted_items = []
 
@@ -338,8 +338,7 @@ def extract_items_with_ai(email_text, local_attachment_paths, is_recovery=False)
                         contents=contents,
                         config=types.GenerateContentConfig(
                             response_mime_type="application/json",
-                            temperature=0.1,
-                            max_output_tokens=8192
+                            temperature=0.1
                         )
                     )
                     raw_text = response.text
@@ -347,9 +346,10 @@ def extract_items_with_ai(email_text, local_attachment_paths, is_recovery=False)
                     chunk_items = json.loads(match.group(0)) if match else json.loads(raw_text)
                     break
                 except Exception as e:
-                    print(f"    [!] AI Error Details ({model_name}): {str(e)}")
+                    err_str = str(e)
+                    print(f"    [!] AI Error Details ({model_name}): {err_str}")
                     if attempt < 3:
-                        time.sleep(backoff_delays[attempt - 1])
+                        time.sleep(2 if "429" in err_str else backoff_delays[attempt - 1])
 
             if chunk_items is None:
                 return None  # API failed — signal caller to keep email UNREAD
