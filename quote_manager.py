@@ -107,10 +107,17 @@ def send_quote_email(gmail_service, recipient_email, cc_emails, quote_no, compan
         except Exception as e:
             print(f"    [!] Warning: Could not fetch original thread metadata: {e}")
             
+    is_manual_fwd = bool(re.match(r'^(?:fwd?|fw):', original_subject.strip(), re.IGNORECASE))
     if original_subject:
-        if not original_subject.lower().startswith('re:'):
-            original_subject = f"Re: {original_subject}"
-        msg['Subject'] = original_subject
+        if is_manual_fwd:
+            clean_subj = re.sub(r'^(?:(?:re|fwd?):\s*)+', '', original_subject.strip(), flags=re.IGNORECASE)
+            msg['Subject'] = f"Quotation {quote_no} - {clean_subj}"
+            thread_exists = False  # Don't bind internal forward headers to the client's email
+            message_id = ""
+        else:
+            if not original_subject.lower().startswith('re:'):
+                original_subject = f"Re: {original_subject}"
+            msg['Subject'] = original_subject
     else:
         clean_po = po_ref.strip()
         if not clean_po or clean_po.upper() == 'GENERAL':
